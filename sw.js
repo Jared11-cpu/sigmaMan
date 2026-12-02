@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'run-study-log-shell:' + self.registration.scope + ':';
-const CACHE_NAME = CACHE_PREFIX + 'v20261128-rd4-offline';
+const CACHE_NAME = CACHE_PREFIX + 'v20261203-ck1-offline';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -7,6 +7,9 @@ const SHELL_ASSETS = [
   './desktop.css',
   './redesign.css',
   './pixel-progress.css',
+  './cockpit-core.css',
+  './cockpit-pages.css',
+  './cockpit-theme.js',
   './pixel-progress.js',
   './shared/score.js',
   './app.js',

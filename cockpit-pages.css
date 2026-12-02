@@ -1,0 +1,371 @@
+/* sigmaMan · AAA cockpit business pages
+ * Load AFTER style.css, pixel-progress.css, redesign.css and desktop.css.
+ * Every style selector is rooted in html[data-theme="cockpit"].
+ * Existing DOM, progress widths, stepped masks, animation names and flip state
+ * remain owned by the application. No font imports or global keyframes.
+ */
+
+/* Component tokens: deliberately separate from the application shell tokens. */
+html[data-theme="cockpit"] {
+  --cp-card: #111114;
+  --cp-inset: #18181d;
+  --cp-hover: #1f1f26;
+  --cp-line: rgba(255,255,255,.08);
+  --cp-ink: #fafafa;
+  --cp-muted: #a1a1aa;
+  --cp-dim: #82828c;
+  --cp-sport: #00e599;
+  --cp-sport-soft: rgba(0,229,153,.14);
+  --cp-study: #38bdf8;
+  --cp-study-soft: rgba(56,189,248,.14);
+  --cp-gold: #f59e0b;
+  --cp-error: #f43f5e;
+}
+
+/* 1. Four energy strips and every reused PixelProgressBar instance.
+ * The renderer has no variant class; it writes c1/c2/c3 inline. The three
+ * !important variables below override those paint values only. Semantic
+ * parents/ARIA track names select blue; no width/progress value is replaced.
+ */
+html[data-theme="cockpit"] .ppb-root {
+  --ppb-track-bg: #18181d;
+  --ppb-track-border: rgba(255,255,255,.10);
+  --ppb-label-color: #fafafa;
+  --ppb-pct-color: #00e599;
+  --ppb-c1: #059669 !important;
+  --ppb-c2: #00e599 !important;
+  --ppb-c3: #6ee7b7 !important;
+  color: var(--cp-ink);
+}
+html[data-theme="cockpit"] :is(.blue-ticker,.is-study,.study-target-card,[data-ring-key="study"],.rd-study-overview-card) .ppb-root,
+html[data-theme="cockpit"] .ppb-root.st-ppb,
+html[data-theme="cockpit"] .ppb-root:has([role="progressbar"][aria-label*="学习"]),
+html[data-theme="cockpit"] .ppb-root:has([role="progressbar"][aria-label*="STUDY"]),
+html[data-theme="cockpit"] .ppb-root[style*="--ppb-c1:#203F91" i] {
+  --ppb-c1: #0284c7 !important;
+  --ppb-c2: #38bdf8 !important;
+  --ppb-c3: #bae6fd !important;
+  --ppb-pct-color: #38bdf8;
+}
+html[data-theme="cockpit"] .ppb-track {
+  background-color: #18181d;
+  background-image: repeating-linear-gradient(90deg,rgba(255,255,255,.025) 0 1px,transparent 1px var(--ppb-px)),repeating-linear-gradient(0deg,rgba(255,255,255,.02) 0 1px,transparent 1px var(--ppb-px));
+  border-color: rgba(255,255,255,.10);
+  border-radius: 0;
+  box-shadow: inset 0 1px 5px rgba(0,0,0,.45);
+}
+html[data-theme="cockpit"] .ppb-rear-glow { filter: blur(6px); mix-blend-mode: screen; }
+html[data-theme="cockpit"] .ppb-grid {
+  background-image: repeating-linear-gradient(90deg,transparent 0 calc(var(--ppb-px) - 1px),rgba(0,0,0,.18) calc(var(--ppb-px) - 1px) var(--ppb-px)),repeating-linear-gradient(0deg,transparent 0 calc(var(--ppb-px) - 1px),rgba(0,0,0,.16) calc(var(--ppb-px) - 1px) var(--ppb-px));
+}
+html[data-theme="cockpit"] .ppb-status-tag { background: var(--cp-inset); color: var(--cp-muted); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .ppb-root.ppb-state-success .ppb-status-tag { background: var(--cp-sport-soft); border-color: rgba(0,229,153,.35); color: var(--cp-sport); }
+html[data-theme="cockpit"] .ppb-root.ppb-state-paused .ppb-status-tag { background: var(--cp-hover); border-color: rgba(255,255,255,.16); color: var(--cp-muted); }
+html[data-theme="cockpit"] .ppb-root.ppb-state-indeterminate .ppb-status-tag { background: var(--cp-study-soft); color: var(--cp-study); border-color: rgba(56,189,248,.35); }
+html[data-theme="cockpit"] .ppb-root.ppb-state-error[data-ppb-state="error"] {
+  --ppb-c1: #be123c !important;
+  --ppb-c2: #f43f5e !important;
+  --ppb-c3: #fda4af !important;
+  --ppb-pct-color: #f43f5e;
+}
+html[data-theme="cockpit"] .ppb-root.ppb-state-error .ppb-status-tag { background: rgba(244,63,94,.14); color: #fda4af; border-color: rgba(244,63,94,.4); }
+html[data-theme="cockpit"] .ppb-note { color: #fda4af; }
+html[data-theme="cockpit"] .ppb-pace { background: #fafafa; box-shadow: 0 0 0 1px #111114; }
+html[data-theme="cockpit"] .ppb-indet-runner {
+  background-image: repeating-linear-gradient(90deg,transparent 0 calc(var(--ppb-px) - 1px),rgba(0,0,0,.18) calc(var(--ppb-px) - 1px) var(--ppb-px)),repeating-linear-gradient(0deg,transparent 0 calc(var(--ppb-px) - 1px),rgba(0,0,0,.16) calc(var(--ppb-px) - 1px) var(--ppb-px)),linear-gradient(90deg,transparent,var(--ppb-c1) 28%,var(--ppb-c2) 60%,var(--ppb-c3) 84%,transparent);
+  box-shadow: 0 0 10px color-mix(in srgb,var(--ppb-c2) 20%,transparent);
+}
+
+/* 2. Page surfaces and shared controls; warm theme is untouched. */
+html[data-theme="cockpit"] :is(.rd-home,.rd-cal-page,.rd-stats-page,.rd-records-page,.records-v2-page,.ach-page) {
+  --rd-canvas: #0b0b0e;
+  --rd-surface: #111114;
+  --rd-surface-soft: #18181d;
+  --rd-border: rgba(255,255,255,.08);
+  --rd-border-strong: rgba(255,255,255,.14);
+  --rd-shadow: 0 8px 24px rgba(0,0,0,.18);
+  --rd-green: #00e599;
+  --rd-teal: #00e599;
+  --rd-red: #f43f5e;
+  color: var(--cp-ink);
+  background-color: #0b0b0e;
+}
+html[data-theme="cockpit"] :is(.rd-card,.rd-today-card,.rd-home-ticker,.rd-stat-card,.rd-records-shell-head,.rd-ach-spotlight) {
+  background: var(--cp-card);
+  color: var(--cp-ink);
+  border-color: var(--cp-line);
+  box-shadow: 0 8px 24px rgba(0,0,0,.18);
+}
+html[data-theme="cockpit"] :is(.rd-today-top h2,.rd-feed-main strong,.rd-check-title,.rd-stat-card-title h3,.rd-stats-head-row h2,.rd-records-shell-title h2,.rd-ach-spot-main h3,.rd-mini-cal-head strong,.rd-cal-title-group h2,.rd-track-head,.rd-track-text strong) { color: var(--cp-ink); }
+html[data-theme="cockpit"] :is(.rd-section-label,.rd-today-col-lbl,.rd-today-col small,.rd-feed-main small,.rd-feed-right,.rd-check-meta,.rd-ticker-sub,.rd-ticker-top small,.rd-stat-card-title small,.rd-stats-footer,.rd-records-shell-title small,.rd-ach-spot-cond,.medal-cond-hint,.rd-track-text small,.rd-track-hint,.rd-cal-legend-inline) { color: var(--cp-muted); }
+html[data-theme="cockpit"] :is(.rd-pill-btn,.rd-icon-btn,.rd-mini-act,.rd-mini-step,.rd-select,.rd-seg,.rd-plan-hub-controls,.rd-track-search,.rd-chart-step-btn) {
+  background: var(--cp-inset);
+  color: var(--cp-ink);
+  border-color: var(--cp-line);
+  box-shadow: none;
+}
+html[data-theme="cockpit"] :is(.rd-pill-btn,.rd-icon-btn,.rd-mini-act,.rd-mini-step,.rd-chart-step-btn):hover:not(:disabled) { background: var(--cp-hover); border-color: rgba(255,255,255,.2); }
+html[data-theme="cockpit"] .rd-seg button { color: var(--cp-muted); }
+html[data-theme="cockpit"] .rd-seg button.active { background: var(--cp-hover); color: var(--cp-ink); box-shadow: inset 0 0 0 1px rgba(255,255,255,.12); }
+html[data-theme="cockpit"] .rd-pill-btn.is-primary { background: var(--cp-sport); color: #051b12; border-color: var(--cp-sport); }
+html[data-theme="cockpit"] .rd-pill-btn.is-blue { background: var(--cp-study); color: #061923; border-color: var(--cp-study); }
+html[data-theme="cockpit"] :is(.rd-dot.is-sport,.rd-dot.is-green,.rd-dot.is-teal) { background: var(--cp-sport); }
+html[data-theme="cockpit"] .rd-dot.is-study { background: var(--cp-study); }
+html[data-theme="cockpit"] .rd-dot.is-gold { background: var(--cp-gold); }
+html[data-theme="cockpit"] :is(.rd-empty-box,.rd-actionable-empty,.rd-day-actual-empty) { background: var(--cp-inset); border-color: var(--cp-line); color: var(--cp-muted); }
+
+/* 3. Today: dual track dashboard, 400m arena and untouched pixel canvas. */
+html[data-theme="cockpit"] .rd-home .home-metrics.ck-home-metrics { background: var(--cp-card); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .rd-home .home-metrics.ck-home-metrics > .metric-tile { background: transparent; color: var(--cp-ink); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .rd-home .home-metrics.ck-home-metrics > .metric-tile:hover { background: var(--cp-hover); }
+html[data-theme="cockpit"] .rd-home .metric-tile.is-combo-tile { background: var(--cp-card) !important; color: var(--cp-ink) !important; }
+html[data-theme="cockpit"] .rd-home .metric-tile.is-combo-tile strong { color: var(--cp-ink) !important; }
+html[data-theme="cockpit"] .rd-home .metric-tile.is-combo-tile small { color: var(--cp-muted) !important; }
+html[data-theme="cockpit"] .rd-home .metric-tile.is-combo-tile:hover { background: var(--cp-hover) !important; }
+html[data-theme="cockpit"] .rd-home .home-today-panel.rd-today-panel { background: #0b0b0e; border-color: var(--cp-line); }
+html[data-theme="cockpit"] .rd-today-col { background: var(--cp-inset); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .rd-today-col:first-child { box-shadow: inset 0 2px var(--cp-sport); }
+html[data-theme="cockpit"] .rd-today-col:last-child { box-shadow: inset 0 2px var(--cp-study); }
+html[data-theme="cockpit"] :is(.rd-today-col strong,.rd-home-ticker strong,.rd-ticker-link) { color: var(--cp-ink); }
+html[data-theme="cockpit"] :is(.rd-today-col strong em,.rd-home-ticker strong em) { color: var(--cp-muted); }
+html[data-theme="cockpit"] :is(.rd-today-badge,.rd-ticker-top em.is-gold) { color: var(--cp-gold); background: rgba(245,158,11,.12); border-color: rgba(245,158,11,.25); }
+html[data-theme="cockpit"] :is(.rd-ticker-top em.is-sport,.rd-feed-pill.is-sport) { color: var(--cp-sport); background: var(--cp-sport-soft); }
+html[data-theme="cockpit"] :is(.rd-ticker-top em.is-study,.rd-feed-pill.is-study) { color: var(--cp-study); background: var(--cp-study-soft); }
+html[data-theme="cockpit"] .rd-ticker-top em.is-ink { color: var(--cp-muted); background: var(--cp-inset); }
+html[data-theme="cockpit"] :is(.rd-check-row,.rd-feed-row) { background: transparent; color: var(--cp-ink); border-color: var(--cp-line); }
+html[data-theme="cockpit"] :is(.rd-check-row,.rd-feed-row):hover { background: var(--cp-hover); }
+html[data-theme="cockpit"] .rd-check-circle { background: var(--cp-inset); border-color: rgba(255,255,255,.22); color: var(--cp-ink); }
+html[data-theme="cockpit"] .rd-check-row.is-done .rd-check-circle { background: var(--cp-sport-soft); border-color: var(--cp-sport); color: var(--cp-sport); }
+html[data-theme="cockpit"] .rd-check-row.is-done .rd-check-title { color: var(--cp-muted); }
+html[data-theme="cockpit"] .rd-act-btn.is-sport { background: var(--cp-sport); color: #051b12; border-color: var(--cp-sport); box-shadow: 0 4px 18px rgba(0,229,153,.12); }
+html[data-theme="cockpit"] .rd-act-btn.is-study { background: var(--cp-study); color: #061923; border-color: var(--cp-study); box-shadow: 0 4px 18px rgba(56,189,248,.12); }
+html[data-theme="cockpit"] .rd-act-btn.is-sport:hover { background: #6ee7b7; }
+html[data-theme="cockpit"] .rd-act-btn.is-study:hover { background: #7dd3fc; }
+html[data-theme="cockpit"] :is(.rd-act-btn.is-focus,.rd-act-btn.is-backfill) { background: var(--cp-inset); color: var(--cp-ink); border-color: var(--cp-line); }
+html[data-theme="cockpit"] :is(.rd-act-btn.is-focus,.rd-act-btn.is-backfill):hover { background: var(--cp-hover); }
+html[data-theme="cockpit"] .track-wrap.pixel-arena-wrap {
+  background-color: var(--cp-card);
+  background-image: linear-gradient(rgba(255,255,255,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.035) 1px,transparent 1px),radial-gradient(ellipse at 50% 48%,rgba(0,229,153,.055),transparent 72%);
+  border-color: var(--cp-line);
+}
+html[data-theme="cockpit"] .pixel-arena-wrap.is-sprinting { box-shadow: inset 0 0 24px rgba(0,229,153,.12),inset 0 0 0 1px rgba(0,229,153,.4); }
+html[data-theme="cockpit"] .pixel-arena-wrap .track-svg .track-surface { fill: rgba(0,229,153,.05); }
+html[data-theme="cockpit"] .pixel-arena-wrap .track-svg .track-infield { fill: #111114; stroke: rgba(255,255,255,.1); }
+html[data-theme="cockpit"] .pixel-arena-wrap .track-svg .lane { stroke: rgba(0,229,153,.24); }
+html[data-theme="cockpit"] .pixel-arena-wrap .track-svg .lane-outer { stroke: var(--cp-sport); }
+html[data-theme="cockpit"] .pixel-arena-wrap .track-svg :is(.dimension,.cross) { stroke: var(--cp-dim); }
+html[data-theme="cockpit"] .pixel-arena-wrap .track-svg text { fill: var(--cp-muted); }
+html[data-theme="cockpit"] .pixel-arena-wrap .track-svg .lane-tag { fill: var(--cp-sport); }
+html[data-theme="cockpit"] .pixel-arena-wrap.is-radar-mode .bp-axis { stroke: rgba(255,255,255,.15); }
+html[data-theme="cockpit"] .pixel-arena-wrap.is-radar-mode .blueprint-svg text { fill: var(--cp-muted); }
+html[data-theme="cockpit"] .pixel-arena-wrap.is-radar-mode .bp-big { fill: var(--cp-ink); }
+html[data-theme="cockpit"] .rd-home .quote { background-color: var(--cp-card); border-color: var(--cp-line); color: var(--cp-ink); box-shadow: inset 0 0 60px rgba(0,0,0,.3); isolation: isolate; }
+html[data-theme="cockpit"] .rd-home .quote::before { opacity: .32; }
+html[data-theme="cockpit"] .rd-home .quote :is(h2,.quote-sub,.quote-meta span) { color: var(--cp-ink); }
+html[data-theme="cockpit"] .rd-home .quote :is(.quote-foot,.quote-tex-btn) { color: var(--cp-muted); }
+html[data-theme="cockpit"] .rd-home .quote .quote-tex-btn { background: rgba(17,17,20,.7); border-color: rgba(255,255,255,.18); }
+html[data-theme="cockpit"] .rd-home .quote .quote-tex-btn.active { color: var(--cp-ink); border-color: var(--cp-sport); background: var(--cp-sport-soft); }
+html[data-theme="cockpit"] :is(.rd-flame-overview-card,.rd-study-overview-card,.combo-stage-card) { background-color: var(--cp-card); border-color: var(--cp-line); color: var(--cp-ink); }
+html[data-theme="cockpit"] :is(.rd-flame-kpi,.rd-flame-kpis.is-light .rd-flame-kpi,.rd-flame-monthly,.rd-study-overview-card .rd-flame-monthly) { background: rgba(17,17,20,.88); border-color: var(--cp-line); }
+html[data-theme="cockpit"] :is(.rd-flame-kpi strong,.rd-flame-kpis.is-light .rd-flame-kpi strong,.rd-flame-monthly-head,.rd-study-overview-card .rd-flame-monthly-head,.rd-flame-track-top,.rd-study-overview-card .rd-flame-track-top) { color: var(--cp-ink); }
+html[data-theme="cockpit"] :is(.rd-flame-kpi small,.rd-flame-kpi span,.rd-flame-track-sub) { color: var(--cp-muted); }
+html[data-theme="cockpit"] .combo-big-num strong { color: var(--cp-gold); }
+
+/* 4. Calendar: month/week/day, dashed plan vs solid actual lanes. */
+html[data-theme="cockpit"] :is(.rd-cal-sidebar,.rd-allday-row,.rd-mcal-header,.rd-mcal-wrap,.rd-grid-head,.rd-hour-axis,.rd-cal-main,.rd-cal-topbar,.rd-cal-subbar,.cal-day-card) { background: var(--cp-card); color: var(--cp-ink); border-color: var(--cp-line); }
+html[data-theme="cockpit"] :is(.rd-day-col-head,.rd-allday-cell,.rd-day-lane,.rd-hour-slot,.rd-mini-cal,.rd-tz-cell,.rd-allday-lbl) { border-color: var(--cp-line); }
+html[data-theme="cockpit"] :is(.rd-day-col-head.is-today,.rd-day-lane.is-today,.rd-allday-cell.is-today,.rd-mini-day.is-in-week) { background: rgba(0,229,153,.045); }
+html[data-theme="cockpit"] :is(.rd-day-num,.rd-mini-day,.rd-wday-num,.rd-cal-range-label,.rd-mcal-month-btn strong) { color: var(--cp-ink); }
+html[data-theme="cockpit"] :is(.rd-mini-dow,.rd-day-col-head small,.rd-hour-lbl,.rd-wday-btn small,.rd-mcal-month-btn small,.rd-allday-lbl,.rd-tz-cell) { color: var(--cp-muted); }
+html[data-theme="cockpit"] .rd-mini-day.is-other { color: var(--cp-dim); }
+html[data-theme="cockpit"] :is(.rd-mini-day,.rd-hour-slot,.rd-track-item):hover { background: var(--cp-hover); }
+html[data-theme="cockpit"] .rd-mini-day.is-selected { box-shadow: inset 0 0 0 1.5px var(--cp-sport); }
+html[data-theme="cockpit"] .rd-mini-day.is-today { color: #051b12 !important; background: var(--cp-sport); }
+html[data-theme="cockpit"] .rd-day-col-head.is-today .rd-day-num { background: var(--cp-sport); color: #051b12; }
+html[data-theme="cockpit"] .rd-wday-btn.is-today .rd-wday-num { background: var(--cp-sport-soft); color: var(--cp-sport); }
+html[data-theme="cockpit"] .rd-wday-btn.is-selected .rd-wday-num { background: var(--cp-sport); color: #051b12; }
+html[data-theme="cockpit"] .rd-track-item.is-active { background: var(--cp-inset); border-color: rgba(255,255,255,.16); box-shadow: none; }
+html[data-theme="cockpit"] :is(.rd-track-count,.rd-habit-tag-pill) { background: var(--cp-inset); color: var(--cp-muted); }
+html[data-theme="cockpit"] .rd-cal-ev { background: #10251f; color: var(--cp-ink); border-left-color: var(--cp-sport); box-shadow: 0 2px 8px rgba(0,0,0,.2); }
+html[data-theme="cockpit"] .rd-cal-ev.is-study { background: #10232f; border-left-color: var(--cp-study); }
+html[data-theme="cockpit"] .rd-cal-ev small { color: var(--cp-muted); }
+html[data-theme="cockpit"] .rd-cal-ev:hover { box-shadow: 0 4px 14px rgba(0,0,0,.35); }
+html[data-theme="cockpit"] .rd-now-line { background: var(--cp-error); }
+html[data-theme="cockpit"] .rd-hour-slot.is-drop-over { background: var(--cp-sport-soft) !important; outline-color: var(--cp-sport); }
+html[data-theme="cockpit"] .rd-allday-chip.is-sport { color: var(--cp-sport); background: var(--cp-sport-soft); }
+html[data-theme="cockpit"] .rd-allday-chip.is-study { color: var(--cp-study); background: var(--cp-study-soft); }
+html[data-theme="cockpit"] .rd-allday-chip.is-habit { color: var(--cp-sport); background: var(--cp-sport-soft); }
+html[data-theme="cockpit"] .rd-allday-chip.is-plan-badge { background: var(--cp-inset) !important; }
+html[data-theme="cockpit"] .rd-allday-chip.is-plan-badge.is-sport { color: var(--cp-sport); border-color: rgba(0,229,153,.5) !important; }
+html[data-theme="cockpit"] .rd-allday-chip.is-plan-badge.is-study { color: var(--cp-study); border-color: rgba(56,189,248,.5) !important; }
+html[data-theme="cockpit"] .rd-allday-chip.is-plan-badge.is-done { background: var(--cp-sport-soft) !important; color: var(--cp-sport) !important; border-color: rgba(0,229,153,.5) !important; }
+html[data-theme="cockpit"] .rd-allday-chip.is-plan-badge.is-study.is-done { background: var(--cp-study-soft) !important; color: var(--cp-study) !important; border-color: rgba(56,189,248,.5) !important; }
+html[data-theme="cockpit"] .rd-feed-row.rd-cal-plan-row { background: var(--cp-inset); border-left-color: var(--cp-sport); }
+html[data-theme="cockpit"] .rd-feed-row.rd-cal-plan-row.is-plan-done { border-left-color: var(--cp-sport); }
+html[data-theme="cockpit"] .rd-feed-pill.is-plan-pill { background: transparent; color: var(--cp-sport); border-color: rgba(0,229,153,.5); }
+html[data-theme="cockpit"] .rd-feed-pill.is-plan-pill.is-study { color: var(--cp-study); border-color: rgba(56,189,248,.5); }
+html[data-theme="cockpit"] .rd-cal-legend-inline em { background: var(--cp-inset); border-color: rgba(255,255,255,.3); }
+html[data-theme="cockpit"] .rd-cal-legend-inline em:last-child { background: var(--cp-sport-soft); color: var(--cp-sport); border-color: rgba(0,229,153,.4); }
+html[data-theme="cockpit"] .cal-cell { background: var(--cp-inset); color: var(--cp-muted); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .cal-cell.ran { background: #064e3b; color: var(--cp-ink); border-color: rgba(0,229,153,.35); }
+html[data-theme="cockpit"] .cal-cell.studied { background: #0c4a6e; color: var(--cp-ink); border-color: rgba(56,189,248,.35); }
+html[data-theme="cockpit"] .cal-cell.both-done { background: linear-gradient(135deg,#064e3b 50%,#0c4a6e 50%); color: var(--cp-ink); border-color: rgba(255,255,255,.25); }
+html[data-theme="cockpit"] .cal-cell.planned-miss { background: var(--cp-study-soft); color: var(--cp-study); border-color: var(--cp-study); }
+html[data-theme="cockpit"] .cal-cell:is(.is-selected,.is-today) { outline-color: var(--cp-sport); box-shadow: none; }
+
+/* Four matrix levels: rest, scheduled, completed, completed today.
+ * Existing classes supply all four levels; explicit data-level selectors are
+ * optional hooks for aggregated intensity, without requiring a JS change.
+ */
+html[data-theme="cockpit"] .plan-28-cell { --cp-matrix: #00e599; background: var(--cp-inset); border-color: var(--cp-line); color: var(--cp-muted); box-shadow: none; }
+html[data-theme="cockpit"] .plan-28-cell.is-study { --cp-matrix: #38bdf8; }
+html[data-theme="cockpit"] .plan-28-cell:is(.is-planned,[data-level="1"]) { background: color-mix(in srgb,var(--cp-matrix) 12%,#111114); color: var(--cp-ink); border-color: color-mix(in srgb,var(--cp-matrix) 30%,transparent); border-style: dashed; }
+html[data-theme="cockpit"] .plan-28-cell:is(.is-done,[data-level="2"]) { background: color-mix(in srgb,var(--cp-matrix) 27%,#111114); color: var(--cp-ink); border-style: solid; border-color: color-mix(in srgb,var(--cp-matrix) 55%,transparent); box-shadow: inset 0 0 10px color-mix(in srgb,var(--cp-matrix) 10%,transparent); }
+html[data-theme="cockpit"] .plan-28-cell:is(.is-done.is-today,[data-level="3"]) { background: color-mix(in srgb,var(--cp-matrix) 43%,#111114); color: #fafafa; border-style: solid; border-color: var(--cp-matrix); box-shadow: 0 0 10px color-mix(in srgb,var(--cp-matrix) 14%,transparent); }
+html[data-theme="cockpit"] .plan-28-cell.is-today { outline-color: var(--cp-matrix); }
+html[data-theme="cockpit"] .plan-28-cell.is-done .p28-state { color: #fafafa; }
+html[data-theme="cockpit"] .plan-28-cell .p28-today { color: #111114; background: var(--cp-gold); }
+html[data-theme="cockpit"] .plan-28-wbtn { background: var(--cp-inset); border-color: var(--cp-line); color: var(--cp-muted); }
+html[data-theme="cockpit"] .plan-28-wbtn.is-on { background: var(--cp-sport-soft); color: var(--cp-ink); border-color: rgba(0,229,153,.4); }
+html[data-theme="cockpit"] .plan-28-wbtn.is-study.is-on { background: var(--cp-study-soft); border-color: rgba(56,189,248,.4); }
+html[data-theme="cockpit"] .habit-dots i { background: #27272f; }
+html[data-theme="cockpit"] .habit-dots i.hit { background: var(--cp-sport); box-shadow: 0 0 5px rgba(0,229,153,.16); }
+
+/* 5. Statistics Storm Hero, clock chamber and chart instruments. */
+html[data-theme="cockpit"] .poster-hero.poster-storm { background-color: #111114; color: var(--cp-ink); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .poster-hero.poster-storm::before { opacity: .25; }
+html[data-theme="cockpit"] .rd-stats-hero .rd-stats-head-row h2 { color: var(--cp-ink); }
+html[data-theme="cockpit"] .rd-stats-hero .rd-hero-eyebrow { color: var(--cp-muted); }
+html[data-theme="cockpit"] .rd-stats-hero .rd-hero-kpi { background: rgba(17,17,20,.9); border-color: rgba(255,255,255,.12); }
+html[data-theme="cockpit"] :is(.rd-hero-kpi strong,.rd-kpi-cell strong,.rd-usage-total-cell strong,.rd-mbar-headline,.rd-dot-year-headline) { color: var(--cp-ink); }
+html[data-theme="cockpit"] :is(.rd-hero-kpi small,.rd-hero-kpi span,.rd-kpi-cell small,.rd-usage-total-cell small,.rd-usage-subrow,.rd-mbar-headline small,.rd-dot-legend) { color: var(--cp-muted); }
+html[data-theme="cockpit"] :is(.rd-stats-page .rd-stats-log-btn,.rd-stats-page .is-hero-light,.rd-stats-more summary,.rd-stats-more-actions button) { background: var(--cp-inset); color: var(--cp-ink); border-color: rgba(255,255,255,.2); }
+html[data-theme="cockpit"] .rd-stats-page .rd-stats-log-btn { background: var(--cp-sport); color: #051b12; border-color: var(--cp-sport); }
+html[data-theme="cockpit"] :is(.pomodoro-panel,.rd-unified-timer) { background: radial-gradient(ellipse at 50% 0,rgba(56,189,248,.055),transparent 70%),#111114; color: var(--cp-ink); border-color: rgba(56,189,248,.22); box-shadow: inset 0 1px rgba(255,255,255,.035),0 12px 28px rgba(0,0,0,.22); }
+/* redesign.css deliberately pins these surfaces to white with !important. */
+html[data-theme="cockpit"] .pomodoro-panel { background: radial-gradient(ellipse at 50% 0,rgba(56,189,248,.055),transparent 70%),#111114 !important; border-color: rgba(56,189,248,.22) !important; box-shadow: inset 0 1px rgba(255,255,255,.035),0 12px 28px rgba(0,0,0,.22) !important; }
+html[data-theme="cockpit"] .study-target-card { background: var(--cp-inset) !important; border-color: var(--cp-line) !important; box-shadow: none !important; }
+html[data-theme="cockpit"] :is(#pomo-clock,#modal-pomo-clock,.pomo-clock-digits) { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: clamp(40px,8vw,64px); line-height: 1.1; letter-spacing: -.04em; color: var(--cp-study); text-shadow: 0 0 24px rgba(56,189,248,.12); }
+html[data-theme="cockpit"] :is(.pomo-head-title h3,.pomo-elapsed-live,.pomo-target-select,.pomo-hint) { color: var(--cp-muted); }
+html[data-theme="cockpit"] :is(.pomo-btn,.pomo-presets button,.pomo-settings-link,.pomo-target-select select) { background: var(--cp-inset); color: var(--cp-ink); border-color: rgba(255,255,255,.14); }
+html[data-theme="cockpit"] :is(.pomo-btn.primary,.pomo-btn.accent,.pomo-presets button.active) { background: var(--cp-study); color: #061923; border-color: var(--cp-study); }
+html[data-theme="cockpit"] .pomo-mode-pill.is-normal { background: var(--cp-study-soft); color: var(--cp-study); }
+html[data-theme="cockpit"] .pomo-state-pill { background: var(--cp-inset); color: var(--cp-muted); }
+html[data-theme="cockpit"] .pomo-state-pill.is-running { background: var(--cp-sport-soft); color: var(--cp-sport); }
+html[data-theme="cockpit"] :is(.pomo-mode-pill.is-strict,.pomo-state-pill.is-voided,.pomo-voided-banner,.pomo-strict-notice) { background: rgba(244,63,94,.1); color: #fda4af; border-color: rgba(244,63,94,.3); }
+html[data-theme="cockpit"] .pomo-strict-notice.is-soft { background: var(--cp-inset); color: var(--cp-muted); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .rd-unified-timer.is-voided { background: #211318; border-color: rgba(244,63,94,.4); }
+html[data-theme="cockpit"] .rd-unified-timer.pomodoro-panel.is-voided { background: #211318 !important; border-color: rgba(244,63,94,.4) !important; }
+html[data-theme="cockpit"] .pomodoro-panel .pomo-error { color: #fda4af; }
+html[data-theme="cockpit"] button[data-action="quick-study"] { background: var(--cp-study-soft); color: var(--cp-study); border: 1px solid rgba(56,189,248,.3); min-height: 40px; padding: 8px 14px; font-family: var(--mono); font-variant-numeric: tabular-nums; border-radius: 10px; }
+html[data-theme="cockpit"] button[data-action="quick-study"]:hover { background: rgba(56,189,248,.22); border-color: var(--cp-study); }
+html[data-theme="cockpit"] :is(.rd-day-plan-panel,.rd-day-plan-row,.rd-day-actual-row,.rd-plan-day-chip,.rd-plan-target-row,.study-target-card,.rd-dot-month,.rd-spline-readout,.rd-bar-readout,.chart-stage-main,.node-detail-card) { background: var(--cp-inset); color: var(--cp-ink); border-color: var(--cp-line); box-shadow: none; }
+html[data-theme="cockpit"] :is(.rd-day-plan-row strong,.rd-day-actual-main strong,.rd-dot-month-lbl,.rd-bar-readout-val,.rd-hbar-val,.rd-hbar-name) { color: var(--cp-ink); }
+html[data-theme="cockpit"] :is(.rd-day-plan-row small,.rd-day-actual-main small,.rd-day-actual-time,.rd-plan-next-pill,.rd-hbar-axis,.rd-bar-readout-extra,.rd-bar-readout-hint) { color: var(--cp-muted); }
+html[data-theme="cockpit"] .rd-svg-chart .rd-grid-dash { stroke: rgba(255,255,255,.08); }
+html[data-theme="cockpit"] :is(.rd-svg-chart .rd-axis-txt,.rd-axis-txt) { fill: var(--cp-muted); font-family: var(--mono); font-variant-numeric: tabular-nums; }
+html[data-theme="cockpit"] :is(.rd-bar-readout.is-active,.rd-spline-readout:hover) { background: var(--cp-hover); border-color: rgba(56,189,248,.3); }
+html[data-theme="cockpit"] :is(.rd-spline-focus-ring,.rd-bar-focus-ring) { stroke: var(--cp-study); }
+html[data-theme="cockpit"] .rd-hbar-track { background: #23232a; }
+html[data-theme="cockpit"] .rd-dot-cell { background: #30303a; border-color: var(--cp-line); border-radius: 3px; }
+html[data-theme="cockpit"] .rd-dot-cell.is-future { background: #18181d; border-color: rgba(255,255,255,.18); }
+html[data-theme="cockpit"] .rd-dot-cell.is-sport { background: var(--cp-sport); box-shadow: 0 0 5px rgba(0,229,153,.12); }
+html[data-theme="cockpit"] .rd-dot-cell.is-study { background: var(--cp-study); box-shadow: 0 0 5px rgba(56,189,248,.12); }
+html[data-theme="cockpit"] .rd-dot-cell.is-both { background: linear-gradient(135deg,#00e599 50%,#38bdf8 50%); }
+html[data-theme="cockpit"] .rd-dot-cell.is-today { box-shadow: 0 0 0 2px var(--cp-ink); }
+html[data-theme="cockpit"] .rd-dot-cell.is-pad { background: transparent; border: 0; box-shadow: none; }
+
+/* 6. Records & PK: four existing member rows, no fabricated members. */
+html[data-theme="cockpit"] :is(.rank-left,.rank-right,.rank-filters,.pace-summary,.records-chart-box,.rec-summary-bar,.records-more-box,.ck-empty-state,.wall-card) { background: var(--cp-card) !important; color: var(--cp-ink); border-color: var(--cp-line) !important; box-shadow: none !important; }
+html[data-theme="cockpit"] .rank-person { background: var(--cp-card) !important; border-color: var(--cp-line); color: var(--cp-ink); gap: 12px; }
+html[data-theme="cockpit"] .rank-person:hover { background: var(--cp-hover) !important; }
+html[data-theme="cockpit"] .rank-person.is-first { background: linear-gradient(90deg,rgba(0,229,153,.09),#111114 75%) !important; border-left-color: var(--cp-sport); }
+html[data-theme="cockpit"] .rank-person .place { background: var(--cp-inset); border-color: rgba(255,255,255,.16); color: var(--cp-muted); }
+html[data-theme="cockpit"] .rank-person.is-first .place { background: var(--cp-sport-soft); color: var(--cp-sport); border-color: rgba(0,229,153,.35); }
+html[data-theme="cockpit"] :is(.rank-result,.rank-main .person-head strong,.pace-summary strong) { color: var(--cp-ink); }
+html[data-theme="cockpit"] :is(.rank-main p,.rank-result small,.pace-summary small,.rank-period-meta,.rank-bonus-note) { color: var(--cp-muted); }
+html[data-theme="cockpit"] .rank-bar { background: var(--cp-inset); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .rank-bar i { background: var(--cp-study); }
+html[data-theme="cockpit"] .rank-person.is-first .rank-bar i { background: var(--cp-sport); }
+html[data-theme="cockpit"] :is(.record-card,.record-card.is-study-receipt) { --cp-receipt-accent: #00e599; background: linear-gradient(145deg,rgba(255,255,255,.025),transparent 45%),#111114; color: var(--cp-ink); border: 1px solid rgba(255,255,255,.12); border-top: 2px solid var(--cp-receipt-accent); box-shadow: 0 14px 36px rgba(0,0,0,.3),inset 0 1px rgba(255,255,255,.035); }
+html[data-theme="cockpit"] .record-card.is-study-receipt { --cp-receipt-accent: #38bdf8; }
+html[data-theme="cockpit"] :is(.record-stamp,.record-actions,.record-numbers,.record-numbers > div,.record-tags span) { border-color: rgba(255,255,255,.12); }
+html[data-theme="cockpit"] .record-stamp { color: var(--cp-muted); }
+html[data-theme="cockpit"] :is(.record-stamp span:first-child,.record-hero-km strong,.record-hero-km.is-study strong) { color: var(--cp-receipt-accent); }
+html[data-theme="cockpit"] :is(.record-hero-km em,.record-hero-km span,.record-note,.record-numbers strong) { color: var(--cp-ink); }
+html[data-theme="cockpit"] .record-hero-km strong { font-size: clamp(32px,6vw,44px); font-weight: 800; line-height: 1; letter-spacing: -.04em; }
+html[data-theme="cockpit"] .record-numbers strong { font-size: 20px; font-weight: 700; }
+html[data-theme="cockpit"] :is(.record-numbers,.record-tags span,.record-subject-line) { background: var(--cp-inset); color: var(--cp-muted); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .record-subject-line { color: var(--cp-study); }
+html[data-theme="cockpit"] .record-photo { display: block; border: 1px solid var(--cp-line); border-radius: 12px; filter: brightness(.9); box-shadow: 0 8px 22px rgba(0,0,0,.3); }
+html[data-theme="cockpit"] .record-card:has(.record-photo) { isolation: isolate; }
+/* The source renders a bare img, so mask on that image supplies the vignette. */
+html[data-theme="cockpit"] .record-photo { mask-image: radial-gradient(ellipse at center,#000 48%,rgba(0,0,0,.6) 100%); }
+html[data-theme="cockpit"] dialog.receipt-dialog { background: #111114; color: var(--cp-ink); border-color: rgba(255,255,255,.14); box-shadow: 0 24px 80px rgba(0,0,0,.6); }
+html[data-theme="cockpit"] dialog.receipt-dialog::backdrop { background: rgba(0,0,0,.72); }
+html[data-theme="cockpit"] .receipt-dialog-head { background: var(--cp-inset); color: var(--cp-ink); border-color: var(--cp-line); }
+html[data-theme="cockpit"] :is(.receipt-close-btn,.receipt-dialog-tools .pager button,.like-btn,.ndc-btn) { position: relative; background: var(--cp-inset); color: var(--cp-muted); border-color: rgba(255,255,255,.15); }
+html[data-theme="cockpit"] :is(.like-btn,.ndc-btn):hover { color: var(--cp-sport); background: var(--cp-sport-soft); border-color: rgba(0,229,153,.3); }
+html[data-theme="cockpit"] :is(.like-btn.liked,.ndc-btn.liked) { color: var(--cp-sport); background: var(--cp-sport-soft); border-color: rgba(0,229,153,.4); box-shadow: 0 0 12px rgba(0,229,153,.08); }
+/* Active feedback lasts while pressed; the existing liked state remains the
+ * persistent confirmation. No generated counter or mutation of real totals. */
+html[data-theme="cockpit"] :is(.like-btn,.ndc-btn[data-action="like-unified"]):active::after { content: "+1"; position: absolute; right: 4px; top: -16px; color: var(--cp-sport); font: 700 12px var(--mono); text-shadow: 0 0 10px rgba(0,229,153,.45); pointer-events: none; }
+html[data-theme="cockpit"] :is(.like-btn.liked,.ndc-btn.liked):active::after { content: "−1"; color: var(--cp-muted); }
+html[data-theme="cockpit"] :is(.delete-btn,.delete-btn:hover) { color: #fda4af; }
+html[data-theme="cockpit"] .records-wall-scoped .wall-card.is-selected { background: var(--cp-hover) !important; border-color: rgba(0,229,153,.5) !important; }
+html[data-theme="cockpit"] .records-wall-scoped .wall-card.is-selected :is(.wall-card-note,.wall-card-meta,.wall-seq,.wall-open-hint,.wall-card-score strong,.wall-card-score em,.wall-person-chip) { color: var(--cp-ink); }
+
+/* 7. Achievements: quiet locked wireframes and restrained earned halos. */
+html[data-theme="cockpit"] .ach-page { width: 100%; min-width: 0; }
+html[data-theme="cockpit"] .medal-card { background: transparent; color: var(--cp-ink); }
+html[data-theme="cockpit"] :is(.medal-front,.medal-back) { background: var(--cp-card); color: var(--cp-ink); border: 1px solid var(--cp-line) !important; box-shadow: none !important; backface-visibility: hidden; -webkit-backface-visibility: hidden; }
+html[data-theme="cockpit"] .medal-front:not(.unlocked) { background: linear-gradient(150deg,rgba(255,255,255,.018),transparent 65%),#111114; }
+html[data-theme="cockpit"] .medal-front:not(.unlocked) .medal-symbol { background: transparent; color: var(--cp-dim); border-color: rgba(255,255,255,.16); box-shadow: none; }
+html[data-theme="cockpit"] .medal-symbol::before { background: #3f3f46; }
+html[data-theme="cockpit"] :is(.medal-code,.medal-flip-hint,.medal-ratio,.medal-cond-hint) { color: var(--cp-muted); opacity: 1; }
+html[data-theme="cockpit"] .medal-progress { background: #23232a; border-color: rgba(255,255,255,.12); height: 6px; }
+html[data-theme="cockpit"] .medal-progress i { background: linear-gradient(90deg,#059669,#00e599); }
+html[data-theme="cockpit"] .medal-front.cat-study .medal-progress i { background: linear-gradient(90deg,#0284c7,#38bdf8); }
+html[data-theme="cockpit"] .medal-front.cat-habit .medal-progress i { background: linear-gradient(90deg,#b45309,#f59e0b); }
+html[data-theme="cockpit"] .medal-front.unlocked { background: radial-gradient(circle at 50% 32%,rgba(0,229,153,.12),transparent 70%),#111114; border-color: rgba(0,229,153,.28) !important; box-shadow: 0 0 20px rgba(0,229,153,.04) !important; }
+html[data-theme="cockpit"] :is(.medal-front.unlocked.cat-habit,.medal-card.is-combo-milestone .medal-front) { background: radial-gradient(circle at 50% 32%,rgba(245,158,11,.13),transparent 70%),#111114; border-color: rgba(245,158,11,.3) !important; box-shadow: 0 0 20px rgba(245,158,11,.05) !important; }
+html[data-theme="cockpit"] .medal-front.unlocked.cat-study { background: radial-gradient(circle at 50% 32%,rgba(56,189,248,.12),transparent 70%),#111114; border-color: rgba(56,189,248,.28) !important; }
+html[data-theme="cockpit"] .medal-front.unlocked .medal-symbol { background: var(--cp-sport-soft); color: var(--cp-sport); border-color: rgba(0,229,153,.45); box-shadow: 0 0 16px rgba(0,229,153,.1); }
+html[data-theme="cockpit"] .medal-front.unlocked.cat-study .medal-symbol { background: var(--cp-study-soft); color: var(--cp-study); border-color: rgba(56,189,248,.4); box-shadow: 0 0 16px rgba(56,189,248,.1); }
+html[data-theme="cockpit"] .medal-front.unlocked.cat-habit .medal-symbol { background: rgba(245,158,11,.12); color: var(--cp-gold); border-color: rgba(245,158,11,.4); box-shadow: 0 0 16px rgba(245,158,11,.1); }
+html[data-theme="cockpit"] .medal-front.unlocked .medal-symbol::before { background: var(--cp-gold); }
+html[data-theme="cockpit"] .medal-title-tag { color: var(--cp-gold); }
+html[data-theme="cockpit"] .medal-back { transform: rotateY(180deg); background: radial-gradient(circle at 50% 0,rgba(245,158,11,.08),transparent 75%),#18181d; }
+html[data-theme="cockpit"] .medal-back :is(strong,.medal-back-ico) { color: var(--cp-gold); }
+html[data-theme="cockpit"] .medal-back p { color: var(--cp-ink); }
+html[data-theme="cockpit"] .medal-back small { color: var(--cp-muted); border-color: var(--cp-line); }
+html[data-theme="cockpit"] .medal-card.flipped:hover .medal-inner { transform: rotateY(180deg); }
+
+/* Numeric instruments, including SVG numbers; no prose-wide monospace. */
+html[data-theme="cockpit"] :is(.ppb-meta,.ppb-pct-text,.rd-today-col strong,.rd-home-ticker strong,.metric-tile strong,.rd-kpi-cell strong,.rd-hero-kpi strong,.rd-flame-kpi strong,.rd-flame-track-top strong,.rd-period-label,.rd-day-num,.rd-mini-day,.rd-wday-num,.rd-hour-lbl,.rd-cal-range-label,.rd-day-actual-time,.rd-usage-total-cell strong,.rd-mbar-headline,.rd-dot-year-headline,.rd-pixel-big-pct,.rd-bar-readout-val,.rd-hbar-val,.rank-result,.rank-hero-score,.pace-summary strong,.record-hero-km strong,.record-numbers strong,.record-stamp,.medal-ratio,.medal-back small,.combo-big-num strong,.meter-pct,.st-progress-row > span,.wall-card-score strong,.ndc-kpi-main strong,.ndc-specs strong) {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Keyboard, phone and motion settings remain theme-local. */
+html[data-theme="cockpit"] :is(.rd-home,.rd-cal-page,.rd-stats-page,.rd-records-page,.ach-page,.receipt-dialog) :is(button,input,select,summary,[tabindex="0"]):focus-visible { outline: 2px solid var(--cp-study); outline-offset: 3px; }
+html[data-theme="cockpit"] :is(.medal-card,.plan-28-cell,.rd-act-btn):focus-visible { outline: 2px solid var(--cp-study); outline-offset: 3px; }
+@media (max-width: 560px) {
+  html[data-theme="cockpit"] .rank-person { gap: 8px; padding: 12px; flex-wrap: wrap; }
+  html[data-theme="cockpit"] .rank-person .place { width: 32px; min-width: 32px; height: 32px; }
+  html[data-theme="cockpit"] .rank-person .rank-main { flex: 1 1 170px; }
+  html[data-theme="cockpit"] .rank-person .rank-result { margin-left: auto; font-size: 20px; }
+  html[data-theme="cockpit"] .record-actions { gap: 8px; flex-wrap: wrap; }
+  html[data-theme="cockpit"] .record-numbers strong { font-size: clamp(14px,4vw,20px); overflow-wrap: anywhere; }
+  html[data-theme="cockpit"] .record-card { margin-left: 12px; margin-right: 12px; padding: 14px; }
+  html[data-theme="cockpit"] .medal-card { min-height: 190px; }
+  html[data-theme="cockpit"] .medal-back { padding: 12px; }
+  html[data-theme="cockpit"] .medal-back strong { font-size: 14px; }
+  html[data-theme="cockpit"] .rd-today-actions { flex-wrap: wrap; }
+  html[data-theme="cockpit"] .rd-today-actions .rd-act-btn { flex: 1 1 120px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="cockpit"] :is(.ppb-grad,.ppb-dot,.ppb-rear-glow,.ppb-indet-runner) { animation: none !important; }
+  html[data-theme="cockpit"] :is(.ppb-fill,.medal-inner,.rank-person,.rd-act-btn,.rd-home-ticker) { transition: none !important; }
+  html[data-theme="cockpit"] .ppb-state-indeterminate .ppb-indet-runner { left: 28%; width: 44%; transform: none !important; }
+}
