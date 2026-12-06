@@ -369,3 +369,40 @@ html[data-theme="cockpit"] :is(.medal-card,.plan-28-cell,.rd-act-btn):focus-visi
   html[data-theme="cockpit"] :is(.ppb-fill,.medal-inner,.rank-person,.rd-act-btn,.rd-home-ticker) { transition: none !important; }
   html[data-theme="cockpit"] .ppb-state-indeterminate .ppb-indet-runner { left: 28%; width: 44%; transform: none !important; }
 }
+
+/* Plan 3: SVG labels need fill as well as CSS text color. */
+html[data-theme="cockpit"] .dual-axis-trend :is(.axis-tick-sport,.axis-title-sport) { fill: #6ee7b7; color: #6ee7b7; }
+html[data-theme="cockpit"] .dual-axis-trend :is(.axis-tick-study,.axis-title-study) { fill: #7dd3fc; color: #7dd3fc; }
+html[data-theme="cockpit"] .dual-axis-trend :is(.axis-title-mid,.bar-x-main) { fill: #c4c4cc; color: #c4c4cc; }
+html[data-theme="cockpit"] .dual-axis-trend .bar-x-main.is-active { fill: #fafafa; color: #fafafa; }
+
+/* Optional front-end hooks: only the cockpit theme paints these surfaces. */
+html[data-theme="cockpit"] :is(.cp-mobile-summary-bar,.cp-sync-pill,.cp-member-pill,.ck-last-btn,.fb-undo-btn,.fb-poster-btn,.hm-tap-detail,.cp-conflict-banner,.cp-auth-card) {
+  box-sizing: border-box; background: #18181d; color: #fafafa;
+  border: 1px solid rgba(255,255,255,.22); border-radius: 12px;
+  padding: 8px 12px; font-size: 14px; line-height: 1.45;
+}
+html[data-theme="cockpit"] :is(.cp-sync-pill,.cp-member-pill,.ck-last-btn) { border-radius: 999px; }
+html[data-theme="cockpit"] :is(button.cp-mobile-summary-bar,.cp-member-pill,.ck-last-btn,.fb-undo-btn,.fb-poster-btn,.ck-stepper button) { min-height: 44px; min-width: 44px; touch-action: manipulation; }
+html[data-theme="cockpit"] .cp-sync-pill { color: #fde68a; font-size: 12px; }
+html[data-theme="cockpit"] .cp-conflict-banner { border-left: 3px solid #fbbf24; color: #fde68a; }
+html[data-theme="cockpit"] .cp-auth-card { border-left: 3px solid #7dd3fc; }
+html[data-theme="cockpit"] .ck-stepper { display: grid; grid-template-columns: 44px minmax(0,1fr) 44px; gap: 8px; align-items: center; }
+html[data-theme="cockpit"] .ck-stepper button { background: #23232a; color: #fafafa; border: 1px solid rgba(255,255,255,.24); border-radius: 10px; font-size: 20px; }
+html[data-theme="cockpit"] .cp-boot-skeleton { min-height: 96px; border-radius: 12px; background: #23232a; }
+html[data-theme="cockpit"] .cp-boot-skeleton[hidden] { display: none; }
+html[data-theme="cockpit"] .hm-tap-detail { min-height: 44px; overflow-wrap: anywhere; }
+html[data-theme="cockpit"] .cp-mobile-summary-bar { display: none; }
+@media (max-width: 760px) {
+  html[data-theme="cockpit"] .cp-mobile-summary-bar { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 44px; white-space: nowrap; overflow: hidden; }
+  html[data-theme="cockpit"] .cp-mobile-summary-bar > .cp-summary-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  html[data-theme="cockpit"] .cp-mobile-summary-bar.is-expanded { flex-wrap: wrap; white-space: normal; overflow: visible; }
+  html[data-theme="cockpit"] .cp-mobile-summary-bar.is-expanded > .cp-summary-text { flex-basis: 100%; white-space: normal; }
+  html[data-theme="cockpit"] .cp-home-compact { display: flex; flex-direction: column; gap: 12px; }
+  html[data-theme="cockpit"] .cp-home-compact > .cp-home-checkin { order: -2; margin-block: 0; }
+  html[data-theme="cockpit"] .cp-home-compact > .cp-home-summary-grid { order: -1; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+  html[data-theme="cockpit"] .cp-home-summary-grid > * { min-width: 0; padding: 12px; }
+  html[data-theme="cockpit"] .cp-home-compact .cp-home-secondary { content-visibility: auto; contain-intrinsic-size: auto 200px; }
+  html[data-theme="cockpit"] :is(.rd-hero-eyebrow,.rd-kpi-cell small,.rd-hero-kpi small,.rd-dot-legend,.record-stamp,.medal-code,.medal-flip-hint,.axis-tick-sport,.axis-tick-study,.axis-title-sport,.axis-title-study,.axis-title-mid,.bar-x-main) { font-size: 12px; opacity: 1; }
+  html[data-theme="cockpit"] :is(.rd-hero-kpi,.record-card,.record-tags span,.rd-day-plan-panel,.rd-dot-month,.medal-progress,.hm-tap-detail) { border-color: rgba(255,255,255,.20); }
+}

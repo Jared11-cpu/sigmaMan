@@ -140,6 +140,19 @@ function initDb(dbPath) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS uploaded_photos (
+      filename TEXT PRIMARY KEY,
+      room_code TEXT NOT NULL REFERENCES rooms(code)
+    );
+
+    CREATE TABLE IF NOT EXISTS room_security_audit (
+      id INTEGER PRIMARY KEY,
+      room_code TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      action TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY,
       name TEXT NOT NULL,
@@ -169,6 +182,34 @@ function initDb(dbPath) {
   ensureColumn(db, 'records_study', 'created_by', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'records_study', 'deleted_at', "TEXT DEFAULT NULL");
   db.prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (2, 'v2_ops_rev_version_auth', ?)").run(new Date().toISOString());
+
+  ensureColumn(db, 'member_sessions', 'expires_at', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'rooms', 'sync_floor', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'rooms', 'plan_floor', 'INTEGER NOT NULL DEFAULT 1');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS item_revisions (
+      room_code TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      item_key TEXT NOT NULL,
+      rev INTEGER NOT NULL,
+      PRIMARY KEY (room_code, scope, item_key)
+    );
+  `);
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const change = db.prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (3, 'v3_public_room_sync', ?)")
+      .run(new Date().toISOString());
+    if (change.changes) {
+      db.exec('DELETE FROM member_sessions WHERE expires_at = 0');
+      db.exec('UPDATE rooms SET sync_floor = version, plan_floor = version');
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    db.close();
+    throw error;
+  }
 
   return db;
 }

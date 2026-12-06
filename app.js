@@ -5,6 +5,12 @@ const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const params = new URLSearchParams(location.search), demo = params.has('demo'), embedded = params.has('embed');
 const STORE = 'run-log-v1';
+const mobileSync = window.sigmaMobileSync;
+const mobileMirror = !demo && mobileSync?.createMirror(STORE + ':' + new URL('.', location.href).pathname);
+const draftMirrorValues = new Map();
+let mobileScheduler = null;
+let authPromptOpen = false;
+let currentSessionRole = 'member';
 const pad = n => String(n).padStart(2, '0');
 const chinaNow = () => new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai' }));
 const dateKey = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
@@ -460,7 +466,7 @@ const hasLocalStorage = (() => {
 })();
 
 // Register PWA Service Worker for offline static shell (never intercepts /api/*)
-if (!embedded && !demo && typeof navigator !== 'undefined' && 'serviceWorker' in navigator && location.protocol.startsWith('http')) {
+if (!embedded && !demo && typeof navigator !== 'undefined' && 'serviceWorker' in navigator && window.isSecureContext && /^https?:$/.test(location.protocol)) {
   const registerSw = () => { navigator.serviceWorker.register('sw.js').catch(() => {}); };
   if (document.readyState === 'complete') registerSw();
   else window.addEventListener('load', registerSw);
@@ -471,12 +477,20 @@ let isServerOnline = false;
 let currentRoomCode = params.get('room') || (hasLocalStorage ? (() => { try { return localStorage.getItem('running_room_code'); } catch { return null; } })() : null) || 'default';
 let sseSource = null;
 let lastSyncError = '';
-let pendingOps = (() => {
-  try { const a = JSON.parse(localStorage.getItem(PENDING_OPS_KEY) || '[]'); return Array.isArray(a) ? a : []; } catch { return []; }
-})();
+let legacyQueue = null;
+try {
+  const saved = JSON.parse(localStorage.getItem(PENDING_OPS_KEY) || 'null');
+  if (Array.isArray(saved)) legacyQueue = saved;
+} catch {}
+let pendingOps = legacyQueue || [];
+let queueReady = !mobileMirror || legacyQueue !== null;
 const inFlightOpIds = new Set();
 let syncRetrying = false;
-function savePendingOps() { try { localStorage.setItem(PENDING_OPS_KEY, JSON.stringify(pendingOps)); } catch {} }
+function savePendingOps() {
+  try { localStorage.setItem(PENDING_OPS_KEY, JSON.stringify(pendingOps)); } catch {}
+  if (queueReady) void mobileMirror?.write(PENDING_OPS_KEY, pendingOps);
+  mobileScheduler?.refresh();
+}
 function nextOpId(prefix = 'op') { return prefix + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8); }
 function roomPendingOps(room = currentRoomCode) {
   return pendingOps.filter(x => (x.roomCode || 'default') === room);
@@ -508,6 +522,7 @@ function enqueuePendingOp(op) {
   if (idx >= 0) pendingOps[idx] = { ...pendingOps[idx], ...normalized, updatedAt: Date.now() };
   else pendingOps.push(normalized);
   savePendingOps();
+  mobileScheduler?.requestRetry();
 }
 async function queueOrSendWriteOp(op) {
   enqueuePendingOp(op);
@@ -590,9 +605,11 @@ function insertLocalRecordDedup(kind, rec, data = state) {
   arr.unshift(normalized);
   return normalized;
 }
-async function flushPendingOps(onlyOpId = null) {
+async function flushPendingOps(onlyOpId = null, autoOnly = false) {
   if (!isServerOnline) return { synced: 0, failed: roomPendingOps().length };
-  const list = roomPendingOps().filter(op => !onlyOpId || op.operationId === onlyOpId);
+  const list = roomPendingOps().filter(op =>
+    (!onlyOpId || op.operationId === onlyOpId) && (!autoOnly || !op.autoBlocked)
+  );
   if (!list.length) return { synced: 0, failed: 0 };
   let synced = 0, failed = 0;
   for (const op of list) {
@@ -616,18 +633,24 @@ async function flushPendingOps(onlyOpId = null) {
         synced++;
       } else {
         const errText = (res && res.error) || '网络连接失败';
+        op.autoBlocked = res?.status >= 400 && res.status < 500 && ![408, 425, 429].includes(res.status);
         op.status = 'failed';
         op.lastError = errText;
         op.updatedAt = Date.now();
         if (res && res.status === 409) {
           op.conflict = true;
-          if (res.currentRecord) op.currentRecord = res.currentRecord;
+          if (res.currentRecord || res.serverItem) op.currentRecord = res.currentRecord || res.serverItem;
+          if (typeof res.serverVersion === 'number') op.serverVersion = res.serverVersion;
         }
         savePendingOps();
         updateLocalRecordSyncStatus(op.kind, op.operationId, op.recordId, 'failed', errText);
         lastSyncError = errText;
         failed++;
-        if (!res || res.status === 0) break;
+        if (res?.status === 401) {
+          openRoomAuthDialog(res.message || '房间口令已失效，请重新登录');
+          break;
+        }
+        if (!op.autoBlocked) break;
       }
     } finally {
       inFlightOpIds.delete(op.operationId);
@@ -833,15 +856,21 @@ async function draftPhotoIdbDel(key) {
     db.close();
   } catch {}
 }
+async function readCheckinDraftPhoto(key, operationId) {
+  const saved = await mobileMirror?.read(key);
+  if (saved?.operationId === operationId && saved?.photo) return saved.photo;
+  return draftPhotoIdbGet(key);
+}
 function draftStorageKey(mode = 'sport', room = currentRoomCode, owner = state?.name || '') {
   return STORE + '_ck_draft::' + encodeURIComponent(String(room || 'default')) + '::' + encodeURIComponent(String(owner || 'default')) + '::' + encodeURIComponent(String(mode || 'sport'));
 }
 function getSavedDraft(mode = 'sport') {
-  if (demo || !hasLocalStorage) return null;
+  if (demo || (!hasLocalStorage && !mobileMirror)) return null;
   try {
-    const raw = localStorage.getItem(draftStorageKey(mode));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
+    const key = draftStorageKey(mode);
+    const parsed = draftMirrorValues.has(key)
+      ? draftMirrorValues.get(key)
+      : JSON.parse(localStorage.getItem(key) || 'null');
     if (!parsed || typeof parsed !== 'object') return null;
     if (parsed.roomCode !== currentRoomCode || parsed.owner !== state.name || parsed.mode !== mode) return null;
     if (mode === 'study') {
@@ -854,13 +883,15 @@ function getSavedDraft(mode = 'sport') {
   } catch { return null; }
 }
 function clearSavedDraft(mode = 'sport') {
-  if (!hasLocalStorage) return;
+  if (demo || (!hasLocalStorage && !mobileMirror)) return;
   const key = draftStorageKey(mode);
-  try { localStorage.removeItem(key); } catch {}
+  try { localStorage.setItem(key, 'null'); } catch {}
+  draftMirrorValues.set(key, null);
+  void mobileMirror?.write(key, null);
   draftPhotoIdbDel(key);
 }
 function persistCheckinDraft(d = draft, s = step) {
-  if (!d || demo || !hasLocalStorage) return;
+  if (!d || demo || (!hasLocalStorage && !mobileMirror)) return;
   const key = draftStorageKey(d.mode);
   const isDataPhoto = typeof d.photo === 'string' && d.photo.startsWith('data:image/');
   const payload = {
@@ -890,8 +921,22 @@ function persistCheckinDraft(d = draft, s = step) {
   try {
     localStorage.setItem(key, JSON.stringify(payload));
   } catch {}
-  if (isDataPhoto) draftPhotoIdbPut(key, d.photo);
-  else draftPhotoIdbDel(key);
+  if (mobileMirror) {
+    const snapshot = { ...payload, photo: d.photo || '', photoInIdb: false };
+    draftMirrorValues.set(key, snapshot);
+    void mobileMirror.write(key, snapshot).then(storage => {
+      if (draftMirrorValues.get(key) !== snapshot) return;
+      if (isDataPhoto) {
+        if (!storage) draftPhotoIdbPut(key, snapshot.photo);
+      } else {
+        draftPhotoIdbDel(key);
+      }
+    });
+  } else if (isDataPhoto) {
+    draftPhotoIdbPut(key, d.photo);
+  } else {
+    draftPhotoIdbDel(key);
+  }
 }
 function setDraftStudySeconds(sec) {
   draft.seconds = Math.max(60, Math.min(16 * 3600, Math.round(sec)));
@@ -935,18 +980,65 @@ function photoTicketLabel(d) {
   return d.photoStorage === 'local-fallback' ? '仅存本机（上传降级）' : '仅存当前浏览器';
 }
 
+function canConnectToServer() {
+  return !embedded && !demo && !location.hostname.endsWith('.github.io') &&
+    (location.protocol === 'https:' || location.protocol === 'http:') && !window.mausbot;
+}
+function fetchApi(input, options, readResponse) {
+  return mobileSync
+    ? mobileSync.fetchWithTimeout(input, options, 10000, readResponse)
+    : fetch(input, options).then(readResponse);
+}
 async function checkServerHealth() {
-  if (embedded || demo) return false;
-  if (location.hostname.endsWith('.github.io')) return false;
-  if (typeof location !== 'undefined' && (location.protocol === 'file:' || location.origin === 'null' || window.mausbot)) return false;
+  if (!canConnectToServer()) return false;
   try {
-    const res = await fetch('/api/health?roomCode=' + encodeURIComponent(currentRoomCode), { cache: 'no-cache' });
-    if (!res.ok) return false;
-    const json = await res.json();
-    return json && json.status === 'ok';
+    return await fetchApi(
+      '/api/health?room=' + encodeURIComponent(currentRoomCode),
+      { cache: 'no-cache' },
+      async response => response.ok && (await response.json())?.status === 'ok'
+    );
   } catch {
     return false;
   }
+}
+
+function openRoomAuthDialog(reasonText = '') {
+  if (authPromptOpen || embedded || demo) return;
+  authPromptOpen = true;
+  const html = '<div class="cp-auth-card">'
+    + (reasonText ? '<p class="cp-auth-reason">' + esc(reasonText) + '</p>' : '')
+    + '<div class="field-group"><label for="auth-room-code">房间代号</label><input id="auth-room-code" value="' + esc(currentRoomCode) + '" autocomplete="off" required></div>'
+    + '<div class="field-group"><label for="auth-person-name">你的名字</label><input id="auth-person-name" value="' + esc(state?.name || '') + '" maxlength="20" required></div>'
+    + '<div class="field-group"><label for="auth-passcode">房间邀请码 / 房主口令</label><input id="auth-passcode" type="password" placeholder="输入房间邀请码（房主输入房主口令）" autocomplete="current-password" required></div>'
+    + '</div>';
+  openEditor('登录联机房间', html, async () => {
+    const room = ($('#auth-room-code')?.value || '').trim() || currentRoomCode;
+    const person = ($('#auth-person-name')?.value || '').trim() || state?.name || '';
+    const passcode = ($('#auth-passcode')?.value || '').trim();
+    if (!passcode) { toast('请输入房间邀请码或房主口令'); return false; }
+    const res = await serverFetch('/session', 'POST', { room, person, passcode });
+    if (!res || !res.ok) {
+      toast(res?.error || '口令验证失败，请重试');
+      return false;
+    }
+    currentRoomCode = res.roomCode || room;
+    currentSessionRole = res.role || 'member';
+    try { localStorage.setItem('running_room_code', currentRoomCode); } catch {}
+    if (res.person && state) state.name = res.person;
+    roomPendingOps().forEach(op => { if (op.autoBlocked && !op.conflict) op.autoBlocked = false; });
+    savePendingOps();
+    authPromptOpen = false;
+    toast('已登录房间（' + (currentSessionRole === 'owner' ? '房主' : '成员') + '）');
+    if (mobileScheduler) void mobileScheduler.runNow();
+    else {
+      await flushPendingOps();
+      const latest = await serverFetch('/state');
+      if (latest?.ok) { state = mergeRemoteState(latest); persistLocalOnly(); render(true); }
+      initSSE();
+    }
+  }, '登录并同步 →');
+  const dlg = $('#editor');
+  if (dlg) dlg.addEventListener('close', () => { authPromptOpen = false; }, { once: true });
 }
 
 async function serverFetch(endpoint, method = 'GET', data = null) {
@@ -958,14 +1050,19 @@ async function serverFetch(endpoint, method = 'GET', data = null) {
   if (data && !(data instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
   }
-  const opts = { method, headers, cache: 'no-cache' };
+  const opts = { method, headers, cache: 'no-cache', credentials: 'same-origin' };
   if (data) {
     opts.body = (data instanceof FormData) ? data : JSON.stringify(data);
   }
   try {
-    const res = await fetch('/api' + endpoint, opts);
-    let json = {};
-    try { json = await res.json(); } catch {}
+    const { res, json } = await fetchApi('/api' + endpoint, opts, async res => {
+      try {
+        return { res, json: await res.json() };
+      } catch (error) {
+        if (error.name === 'AbortError') throw error;
+        return { res, json: {} };
+      }
+    });
     if (!res.ok) {
       const errMsg = json.error || json.message || ('请求失败 (' + res.status + ')');
       if (method !== 'GET') lastSyncError = errMsg;
@@ -995,7 +1092,7 @@ function initSSE() {
   if (embedded || demo || !isServerOnline || typeof EventSource === 'undefined') return;
   if (sseSource) sseSource.close();
   try {
-    sseSource = new EventSource('/api/events?roomCode=' + encodeURIComponent(currentRoomCode));
+    sseSource = new EventSource('/api/events?room=' + encodeURIComponent(currentRoomCode));
     sseSource.addEventListener('state_change', async ev => {
       let evt = null;
       try { evt = ev && ev.data ? JSON.parse(ev.data) : null; } catch {}
@@ -1008,15 +1105,26 @@ function initSSE() {
         return;
       }
       const sinceRev = Number(state.dataVersion) || 0;
-      const diffRes = await serverFetch('/changes?room=' + encodeURIComponent(currentRoomCode) + '&since=' + sinceRev);
+      const diffRes = await serverFetch('/changes?room=' + encodeURIComponent(currentRoomCode) + '&since=' + sinceRev + '&limit=100');
       if (diffRes && diffRes.ok) {
-        if (!diffRes.hasChanges) return;
         if (diffRes.state) {
           state = mergeRemoteState(diffRes.state);
+          if (typeof diffRes.nextSince === 'number') state.dataVersion = diffRes.nextSince;
           persistLocalOnly();
           render(true);
           return;
         }
+        if (diffRes.resetRequired) {
+          const snapRes = await serverFetch('/changes?room=' + encodeURIComponent(currentRoomCode) + '&since=0&includeSnapshot=1');
+          if (snapRes?.ok && snapRes.state) {
+            state = mergeRemoteState(snapRes.state);
+            if (typeof snapRes.nextSince === 'number') state.dataVersion = snapRes.nextSince;
+            persistLocalOnly();
+            render(true);
+            return;
+          }
+        }
+        if (Array.isArray(diffRes.changes) && diffRes.changes.length === 0 && !diffRes.hasMore) return;
       }
       const remoteState = await serverFetch('/state');
       if (remoteState && remoteState.ok) {
@@ -1028,7 +1136,7 @@ function initSSE() {
     sseSource.onerror = () => {
       sseSource.close();
       sseSource = null;
-      setTimeout(initSSE, 10000);
+      setTimeout(() => { if (!sseSource) initSSE(); }, 10000);
     };
   } catch (err) {
     console.warn('[SSE] EventSource init failed:', err);
@@ -1074,6 +1182,7 @@ function persist(syncPlans = false) {
       endpoint: '/plans',
       method: 'PATCH',
       payload: {
+        baseVersion: Number(state.dataVersion) || 1,
         goal: state.goal,
         days: state.days,
         studyGoal: state.studyGoal,
@@ -1328,6 +1437,48 @@ function updateHeader() {
     ];
     const liveChunks = liveItems.map(t => '<span>' + esc(t) + '</span><em>◆</em>').join('');
     liveMarquee.innerHTML = marqueeTrackMarkup(liveChunks);
+  }
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.syncSummaryBar === 'function') {
+    const ops = roomPendingOps();
+    const failedCount = ops.filter(x => x.status === 'failed').length;
+    const syncKey = failedCount ? 'failed' : (ops.length ? (isServerOnline ? 'pending' : 'local') : (isServerOnline ? 'synced' : 'local'));
+    const syncLabel = failedCount ? ('失败 ' + failedCount) : (ops.length ? ('待同步 ' + ops.length) : (isServerOnline ? '已同步' : '仅本机'));
+    const activePerspective = (chartPersonFilter && chartPersonFilter !== 'all' && allMembers().includes(chartPersonFilter)) ? chartPersonFilter : state.name;
+    const rsToday = todaySportSummary(activePerspective);
+    const ssToday = todayStudySummary(activePerspective);
+    window.sigmaMobileUX.syncSummaryBar({
+      activeMember: activePerspective,
+      activeColor: memberColor(activePerspective),
+      brief: '今日跑 ' + rsToday.km.toFixed(1) + 'km · 学 ' + ssToday.hours.toFixed(1) + 'h · 自律 ' + hb.done + '/' + hb.total,
+      syncKey,
+      syncLabel,
+      members: allMembers().map(m => {
+        const mr = todaySportSummary(m), ms = todayStudySummary(m);
+        return {
+          name: m,
+          isSelf: m === state.name,
+          color: memberColor(m),
+          meta: '今日 ' + mr.km.toFixed(1) + 'km / ' + ms.hours.toFixed(1) + 'h'
+        };
+      }),
+      onSelectMember: chosen => {
+        if (chosen === state.name) {
+          chartPersonFilter = 'all';
+          recordPersonFilter = 'mine';
+        } else {
+          chartPersonFilter = chosen;
+          recordPersonFilter = 'all';
+        }
+        selectedNodeKey = '';
+        render(true);
+        toast('已切换视角：' + chosen);
+      },
+      onAddMember: () => {
+        const addBtn = document.querySelector('[data-action="add-person"]');
+        if (addBtn) addBtn.click();
+        else openSettingsDialog();
+      }
+    });
   }
 }
 
@@ -2757,8 +2908,8 @@ function buildMiniMonthMarkup(ym, anchorDk, weekDaysSet, byDate) {
     const hasSt = dayItems.some(x => x._kind === 'study');
     const dots = (hasSp || hasSt)
       ? '<span class="rd-mini-dots">'
-        + (hasSp ? '<i style="background:#e5492b"></i>' : '')
-        + (hasSt ? '<i style="background:#203f91"></i>' : '')
+        + (hasSp ? '<i style="background:' + themePalette().sport + '"></i>' : '')
+        + (hasSt ? '<i style="background:' + themePalette().study + '"></i>' : '')
         + '</span>'
       : '';
     cells += '<button type="button" class="rd-mini-day'
@@ -2993,7 +3144,7 @@ function calendarPage() {
     return '<button type="button" class="rd-wday-btn' + (isT ? ' is-today' : '') + (isSel ? ' is-selected' : '') + '" data-action="cal-pick-date" data-value="' + dk + '">'
       + '<small>' + '日一二三四五六'[dt.getDay()] + '</small>'
       + '<span class="rd-wday-num">' + dt.getDate() + '</span>'
-      + '<span class="rd-wday-dots">' + (hasSp ? '<i style="background:#e5492b"></i>' : '') + (hasSt ? '<i style="background:#203f91"></i>' : '') + '</span>'
+      + '<span class="rd-wday-dots">' + (hasSp ? '<i style="background:' + themePalette().sport + '"></i>' : '') + (hasSt ? '<i style="background:' + themePalette().study + '"></i>' : '') + '</span>'
       + '</button>';
   }).join('');
 
@@ -3236,15 +3387,17 @@ function renderYearDotMatrixCard(yearNum, mySport, myStudy) {
   const dayMap = new Map();
   mySport.forEach(r => {
     if (String(r.date).startsWith(yearNum + '-')) {
-      const cur = dayMap.get(r.date) || { sp: false, st: false };
+      const cur = dayMap.get(r.date) || { sp: false, st: false, km: 0, min: 0 };
       cur.sp = true;
+      cur.km += Number(r.km) || 0;
       dayMap.set(r.date, cur);
     }
   });
   myStudy.forEach(r => {
     if (String(r.date).startsWith(yearNum + '-')) {
-      const cur = dayMap.get(r.date) || { sp: false, st: false };
+      const cur = dayMap.get(r.date) || { sp: false, st: false, km: 0, min: 0 };
       cur.st = true;
+      cur.min += studyMinutesOf(r);
       dayMap.set(r.date, cur);
     }
   });
@@ -3280,7 +3433,8 @@ function renderYearDotMatrixCard(yearNum, mySport, myStudy) {
       if (!cls && dk > bjToday) cls = 'is-future';
       if (dk === bjToday) cls = (cls ? cls + ' ' : '') + 'is-today';
       const tipState = cls.includes('is-both') ? '双轨完成' : cls.includes('is-sport') ? '已完成运动' : cls.includes('is-study') ? '已完成学习' : cls.includes('is-future') ? '未来日期' : '未打卡';
-      cells += '<span class="rd-dot-cell ' + cls + '" title="' + dk + ' · ' + tipState + '"></span>';
+      const hbDay = habitRateForDate(dk);
+      cells += '<span class="rd-dot-cell ' + cls + '" data-date="' + dk + '" data-km="' + (st ? st.km.toFixed(1) : '0') + '" data-min="' + (st ? Math.round(st.min) : 0) + '" data-hb="' + hbDay.done + '/' + hbDay.total + '" data-state="' + tipState + '" title="' + dk + ' · ' + tipState + '"></span>';
     }
     return '<div class="rd-dot-month"><span class="rd-dot-month-lbl">' + (mIdx + 1) + '月</span><div class="rd-dot-month-cells">' + cells + '</div></div>';
   }).join('');
@@ -5279,7 +5433,7 @@ function people() {
         + '</div>';
     }).join('') + '</div></div>'
     + '<aside class="people-brief">'
-    + '<div class="brief-sunrise-art"><svg viewBox="0 0 360 110" aria-hidden="true"><defs><pattern id="sun-grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="#9996" stroke-width=".25"/></pattern></defs><rect width="360" height="110" fill="url(#sun-grid)" opacity=".45"/><path d="M18 82H342" stroke="#262624" stroke-width="1.5"/><path d="M90 82A90 90 0 0 1 270 82" fill="rgba(229,73,43,.14)" stroke="#e5492b" stroke-width="2"/><circle cx="180" cy="82" r="24" fill="#e5492b"/><text x="180" y="102" text-anchor="middle" style="font:700 9px var(--mono);fill:#6e6d65">06:10 RUN  ·  08:30 STUDY  ·  PK</text></svg></div>'
+    + '<div class="brief-sunrise-art"><svg viewBox="0 0 360 110" aria-hidden="true"><defs><pattern id="sun-grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="#9996" stroke-width=".25"/></pattern></defs><rect width="360" height="110" fill="url(#sun-grid)" opacity=".45"/><path d="M18 82H342" stroke="' + themePalette().axisLine + '" stroke-width="1.5"/><path d="M90 82A90 90 0 0 1 270 82" fill="rgba(229,73,43,.14)" stroke="#e5492b" stroke-width="2"/><circle cx="180" cy="82" r="24" fill="#e5492b"/><text x="180" y="102" text-anchor="middle" style="font:700 9px var(--mono);fill:' + themePalette().inkDim + '">06:10 RUN  ·  08:30 STUDY  ·  PK</text></svg></div>'
     + '<div class="brief-head">' + icon('target') + '<div><strong>明日双轨行动清单</strong><small>跑步 ' + nextRun() + ' · 学习 ' + nextStudy() + '</small></div></div>'
     + '<ul class="prep-list">'
     + '<li><span>01</span><div><strong>睡前备好跑鞋与耳机</strong><small>闹钟一响即刻出发，不给赖床留余地</small></div></li>'
@@ -5527,7 +5681,7 @@ function openPixelProgressDemoModal() {
     + '<select id="ppb-m-state"><option value="loading">loading</option><option value="paused">paused</option><option value="success">success</option><option value="error">error</option><option value="indeterminate">indeterminate</option></select>'
     + '</div>'
     + '<div id="ppb-m-live" style="margin-top:10px"></div>'
-    + '<div id="ppb-m-rings" style="margin-top:14px;display:flex;gap:12px;flex-wrap:wrap;justify-content:space-around;padding-top:12px;border-top:1px solid #393530">'
+    + '<div id="ppb-m-rings" style="margin-top:14px;display:flex;gap:12px;flex-wrap:wrap;justify-content:space-around;padding-top:12px;border-top:1px solid ' + themePalette().axisLine + '">'
     + ringMilestones.map(rm => PixelProgressBar.renderRingHtml({ progress: rm.p, variant: rm.v, size: 96, thickness: 18, state: rm.p === 100 ? 'success' : 'loading', label: rm.lbl, showStatus: false })).join('')
     + '</div>'
     + '</div></div>';
@@ -5635,6 +5789,9 @@ function openSettingsDialog() {
     + '</section>';
 
   openEditor('设置与备份', html, null);
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.enhanceSettingsDialog === 'function') {
+    window.sigmaMobileUX.enhanceSettingsDialog($('#editor-body'));
+  }
   syncMotion();
   const firstSettingCtrl = $('#strict-study-toggle') || $('#motion-toggle:not(:disabled)') || $('#settings-rename');
   if (firstSettingCtrl) firstSettingCtrl.focus({ preventScroll: true });
@@ -6527,7 +6684,7 @@ document.addEventListener('click', async e => {
           operationId: nextOpId('hblog'),
           coalesceKey: 'hblog:' + state.name + ':' + editDate,
           kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT',
-          payload: { person: state.name, date: editDate, habitIds: nextDone }
+          payload: { baseVersion: Number(state.dataVersion) || 1, person: state.name, date: editDate, habitIds: nextDone }
         });
       }
       persistLocalOnly();
@@ -7049,14 +7206,14 @@ document.addEventListener('click', async e => {
     const arr = state.habitLogs[dk] || [];
     state.habitLogs[dk] = arr.includes(hid) ? arr.filter(id => id !== hid) : [...arr, hid];
     persistLocalOnly(); render(true);
-    queueOrSendWriteOp({ operationId: nextOpId('hblog'), coalesceKey: 'hblog:' + state.name + ':' + dk, kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT', payload: { person: state.name, date: dk, habitIds: state.habitLogs[dk] } });
+    queueOrSendWriteOp({ operationId: nextOpId('hblog'), coalesceKey: 'hblog:' + state.name + ':' + dk, kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT', payload: { baseVersion: Number(state.dataVersion) || 1, person: state.name, date: dk, habitIds: state.habitLogs[dk] } });
     return;
   }
   if (a === 'toggle-habit') {
     const arr = state.habitLogs[today()] || [];
     state.habitLogs[today()] = arr.includes(v) ? arr.filter(id => id !== v) : [...arr, v];
     persistLocalOnly(); render(true);
-    queueOrSendWriteOp({ operationId: nextOpId('hblog'), coalesceKey: 'hblog:' + state.name + ':' + today(), kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT', payload: { person: state.name, date: today(), habitIds: state.habitLogs[today()] } });
+    queueOrSendWriteOp({ operationId: nextOpId('hblog'), coalesceKey: 'hblog:' + state.name + ':' + today(), kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT', payload: { baseVersion: Number(state.dataVersion) || 1, person: state.name, date: today(), habitIds: state.habitLogs[today()] } });
     return;
   }
   if (a === 'add-habit') {
@@ -7187,13 +7344,15 @@ document.addEventListener('click', async e => {
     const [kind, idStr] = v.split(':'), id = Number(idStr);
     openEditor('删除这条打卡记录？', '<p>确认删除选中的' + (kind === 'study' ? '学习（将同步扣减关联目标小时）' : '运动') + '记录？统计图表将同步更新。</p>', async () => {
       const delOpId = nextOpId('del');
+      const targetRec = (kind === 'study' ? state.studyRecords : state.records).find(x => x.id === id);
+      const delBaseVersion = Number(targetRec?.version) || 1;
       if (isServerOnline) {
         markSelfOpId(delOpId);
-        const res = await serverFetch('/records/' + kind + '/' + id, 'DELETE', { person: state.name, operationId: delOpId });
+        const res = await serverFetch('/records/' + kind + '/' + id, 'DELETE', { person: state.name, baseVersion: delBaseVersion, operationId: delOpId });
         if (!res.ok && res.status !== 0) { toast(res.error || '删除失败'); return false; }
-        if (!res.ok) enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name }, status: 'failed', lastError: res.error || '网络异常' });
+        if (!res.ok) enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name, baseVersion: delBaseVersion }, status: 'failed', lastError: res.error || '网络异常' });
       } else {
-        enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name }, status: 'pending', lastError: '' });
+        enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name, baseVersion: delBaseVersion }, status: 'pending', lastError: '' });
       }
       if (kind === 'study') state.studyRecords = state.studyRecords.filter(x => x.id !== id);
       else state.records = state.records.filter(x => x.id !== id);
@@ -7267,7 +7426,7 @@ function openCheckin(mode = 'sport', targetId = null, personName = state.name, o
     if (saved.photoInIdb && !draft.photo) {
       const key = draftStorageKey(mode);
       const restoreOpId = draft.operationId;
-      draftPhotoIdbGet(key).then(dataUrl => {
+      readCheckinDraftPhoto(key, restoreOpId).then(dataUrl => {
         if (!draft || draft.operationId !== restoreOpId) return;
         if (dataUrl) {
           draft.photo = dataUrl;
@@ -7492,6 +7651,9 @@ function drawModal() {
       el.addEventListener('touchend', onEnd);
     });
   }
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.enhanceCheckinForm === 'function') {
+    window.sigmaMobileUX.enhanceCheckinForm(root, { mode: draft.mode });
+  }
   const focusTarget = (draft.saveState === 'failed' || draft.saveState === 'local-failed' ? $('[data-modal="save"]') : $('.modal-mode-switch button.active'))
     || $('.ck-core input, .ck-core select')
     || $('.close-modal');
@@ -7535,6 +7697,9 @@ function finalizeCheckinSave(savedMode, savedRec, who) {
     return;
   }
   state = next;
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.recordLastInput === 'function') {
+    window.sigmaMobileUX.recordLastInput(savedMode, savedRec);
+  }
   if (queued && !demo) queueSavedCheckin(savedMode, savedRec);
   recordSelectKey = savedMode + ':' + savedRec.id;
   newlyArchivedRecordKey = recordSelectKey;
@@ -7649,7 +7814,7 @@ $('#modal-root').addEventListener('click', async e => {
       if (savedOther.photoInIdb && !draft.photo) {
         const k = draftStorageKey(v);
         const rop = draft.operationId;
-        draftPhotoIdbGet(k).then(du => {
+        readCheckinDraftPhoto(k, rop).then(du => {
           if (!draft || draft.operationId !== rop) return;
           if (du) { draft.photo = du; draft.photoRestoreWarning = false; }
           else { draft.photoRestoreWarning = true; }
@@ -8633,7 +8798,7 @@ function drawPixelMatrix(canvas, phase = 0) {
   const theme = canvas.dataset.pixelTheme || 'blue';
 
   if (theme === 'lightning') {
-    const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+    const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('pixel') : Math.min(window.devicePixelRatio || 1, 2);
     const bw = Math.round(w * dpr);
     const bh = Math.round(h * dpr);
     if (canvas.width !== bw || canvas.height !== bh) {
@@ -8856,7 +9021,7 @@ function drawPixelMatrix(canvas, phase = 0) {
   }
 
   if (theme === 'flame') {
-    const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+    const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('pixel') : Math.min(window.devicePixelRatio || 1, 2);
     const bw = Math.round(w * dpr);
     const bh = Math.round(h * dpr);
     if (canvas.width !== bw || canvas.height !== bh) {
@@ -9065,7 +9230,7 @@ function drawPixelMatrix(canvas, phase = 0) {
 
 
   if (theme === 'storm') {
-    const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+    const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('pixel') : Math.min(window.devicePixelRatio || 1, 2);
     const bw = Math.round(w * dpr);
     const bh = Math.round(h * dpr);
     if (canvas.width !== bw || canvas.height !== bh) {
@@ -9381,7 +9546,7 @@ function drawPixelMatrix(canvas, phase = 0) {
   }
 
   if (theme === 'frost') {
-    const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+    const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('pixel') : Math.min(window.devicePixelRatio || 1, 2);
     const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
     if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -9875,7 +10040,7 @@ function drawArenaCanvas(canvas, nowMs) {
   const w = canvas.clientWidth || 440;
   const h = canvas.clientHeight || 215;
   if (!w || !h) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+  const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('arena') : Math.min(window.devicePixelRatio || 1, 2);
   const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
   if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -9989,7 +10154,7 @@ function drawComboParticlesCanvas(canvas, nowMs) {
   if (!ctx) return;
   const w = canvas.clientWidth || 320, h = canvas.clientHeight || 96;
   if (!w || !h) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('particles') : Math.min(window.devicePixelRatio || 1, 1.5);
   const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
   if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -10127,6 +10292,44 @@ function triggerCheckinFeedback(opts) {
   }
   if (retryBtn) retryBtn.addEventListener('click', () => dismiss({ restoreFocus: false }));
 
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.enhanceFeedbackReceipt === 'function') {
+    window.sigmaMobileUX.enhanceFeedbackReceipt(root, opts, {
+      onUndo: async recordKey => {
+        const [kind, idStr] = String(recordKey || '').split(':');
+        const id = Number(idStr);
+        if (!kind || !Number.isFinite(id)) return;
+        const delOpId = nextOpId('del');
+        const targetRec = (kind === 'study' ? state.studyRecords : state.records).find(x => x.id === id);
+        const delBaseVersion = Number(targetRec?.version) || 1;
+        if (isServerOnline) {
+          markSelfOpId(delOpId);
+          const res = await serverFetch('/records/' + kind + '/' + id, 'DELETE', { person: state.name, baseVersion: delBaseVersion, operationId: delOpId });
+          if (!res.ok && res.status !== 0) { toast(res.error || '撤回失败'); return; }
+          if (!res.ok) enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name, baseVersion: delBaseVersion }, status: 'failed', lastError: res.error || '网络异常' });
+        } else {
+          enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name, baseVersion: delBaseVersion }, status: 'pending', lastError: '' });
+        }
+        if (kind === 'study') state.studyRecords = state.studyRecords.filter(x => x.id !== id);
+        else state.records = state.records.filter(x => x.id !== id);
+        recomputeStudyTargetDoneHours();
+        if (recordSelectKey === recordKey) recordSelectKey = '';
+        if (newlyArchivedRecordKey === recordKey) newlyArchivedRecordKey = '';
+        dismiss({ restoreFocus: false });
+        persistLocalOnly();
+        render(true);
+        toast('已撤回本次打卡记录。');
+      },
+      onPoster: () => {
+        poster();
+        toast('战报图已生成并开始下载。');
+      },
+      onRanking: () => {
+        dismiss({ restoreFocus: false });
+        navigate('ranking');
+      }
+    });
+  }
+
   if (isPaused) return;
 
   const pal = themePalette();
@@ -10200,13 +10403,21 @@ function initPixelMatrices() {
       hero.prepend(c);
     }
   });
+  if (mobileCanvas) {
+    mobileCanvas.refresh();
+    return;
+  }
   [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase));
   const nowDraw = performance.now();
   [...document.querySelectorAll('.arena-fx-canvas')].forEach(c => drawArenaCanvas(c, nowDraw));
   [...document.querySelectorAll('.combo-particles-canvas')].forEach(c => drawComboParticlesCanvas(c, nowDraw));
   requestAnimationFrame(() => {
     const n2 = performance.now();
-    [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase));
+    if (mobileCanvas) {
+    mobileCanvas.refresh();
+    return;
+  }
+  [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase));
     [...document.querySelectorAll('.arena-fx-canvas')].forEach(c => drawArenaCanvas(c, n2));
     [...document.querySelectorAll('.combo-particles-canvas')].forEach(c => drawComboParticlesCanvas(c, n2));
   });
@@ -10247,6 +10458,26 @@ function startPixelLoop() {
   pixelFrameId = requestAnimationFrame(stepFrame);
 }
 
+const mobileCanvas = mobileSync?.createCanvasController({
+  selector: '.pixel-matrix-canvas, .arena-fx-canvas, .combo-particles-canvas',
+  draw(canvases, now, animated) {
+    if (animated) {
+      const themes = new Set(canvases.map(canvas => canvas.dataset.pixelTheme));
+      const lightning = now < lightningSurgeUntil ||
+        canvases.some(canvas => canvas._lightningState?.active);
+      if (lightning) pixelPhase += 0.035;
+      else if (themes.has('frost')) pixelPhase += 0.092;
+      else if (themes.has('flame') || themes.has('storm')) pixelPhase += 0.072;
+      else pixelPhase += 0.11;
+    }
+    for (const canvas of canvases) {
+      if (canvas.classList.contains('pixel-matrix-canvas')) drawPixelMatrix(canvas, pixelPhase);
+      else if (canvas.classList.contains('arena-fx-canvas')) drawArenaCanvas(canvas, now);
+      else drawComboParticlesCanvas(canvas, now);
+    }
+  }
+});
+
 let motionPaused = false;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 function syncMotion() {
@@ -10267,7 +10498,8 @@ function syncMotion() {
   enhanceTextStagger();
   clearInterval(quoteTimer);
   if (!stopped && view === 'home') quoteTimer = setInterval(nextQuote, 7000);
-  if (stopped) { stopPixelLoop(); const np = performance.now(); [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase)); [...document.querySelectorAll('.arena-fx-canvas')].forEach(c => drawArenaCanvas(c, np)); [...document.querySelectorAll('.combo-particles-canvas')].forEach(c => drawComboParticlesCanvas(c, np)); } else startPixelLoop();
+  if (mobileCanvas) mobileCanvas.setAnimated(!stopped);
+  else if (stopped) { stopPixelLoop(); const np = performance.now(); [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase)); [...document.querySelectorAll('.arena-fx-canvas')].forEach(c => drawArenaCanvas(c, np)); [...document.querySelectorAll('.combo-particles-canvas')].forEach(c => drawComboParticlesCanvas(c, np)); } else startPixelLoop();
 }
 $('.bottom-nav')?.addEventListener('keydown', e => {
   const btns = [...document.querySelectorAll('.bottom-nav .ck-nav-btn')];
@@ -10288,13 +10520,18 @@ document.addEventListener('visibilitychange', syncMotion);
 const originalRender = render;
 render = function (preserveScroll = false) {
   originalRender(preserveScroll); enhanceTextStagger(); initPixelMatrices(); syncMotion();
+  if (window.sigmaMobileCharts) window.sigmaMobileCharts.enhance();
+  if (mobileScheduler) mobileScheduler.refresh();
+  else if (!embedded && !demo) {
+    mobileSync?.updateSyncBadge({ pending: roomPendingOps().length, offline: true });
+  }
   if (window.mausbot?.setContext) {
     try { window.mausbot.setContext('view=' + view + ' | progressTab=' + progressTab + ' | dualChartMode=' + dualChartMode); } catch {}
   }
 };
 const originalDrawModal = drawModal;
 drawModal = function () { originalDrawModal(); enhanceTextStagger(); };
-window.addEventListener('resize', () => { [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase)); });
+window.addEventListener('resize', () => { if (!mobileCanvas) [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase)); });
 window.addEventListener('sigma:themechange', () => {
   render(true);
   if (typeof refreshStudyTimerModalIfOpen === 'function') refreshStudyTimerModalIfOpen();
@@ -10305,36 +10542,41 @@ window.addEventListener('sigma:themechange', () => {
 });
 updateHeader(); tick(); setInterval(tick, 1000); render();
 
-// URL checkin parameters auto popup
-const checkinParam = params.get('checkin');
-if (checkinParam === 'snap' || checkinParam === 'sport') {
-  openCheckin('sport');
-} else if (checkinParam === 'distance') {
-  openCheckin('sport');
-  step = 0;
-  draft.km = 6.4;
-  drawModal();
-} else if (checkinParam === 'study') {
-  openCheckin('study');
+function openInitialCheckin(queuedMode) {
+  const requestedMode = params.get('checkin');
+  const mode = ['snap', 'sport', 'distance', 'study'].includes(requestedMode)
+    ? requestedMode : queuedMode;
+  if (mode === 'study') openCheckin('study');
+  else if (mode === 'sport' || mode === 'snap' || mode === 'distance') {
+    openCheckin('sport');
+    if (mode === 'distance') {
+      step = 0;
+      draft.km = 6.4;
+      drawModal();
+    }
+  }
 }
 
 // Online/Offline recovery listeners (guarded against embedded/demo iframe)
-if (!embedded && !demo && typeof window !== 'undefined') {
+if (canConnectToServer() && typeof window !== 'undefined') {
   window.addEventListener('offline', () => {
     isServerOnline = false;
     if (sseSource) { try { sseSource.close(); } catch {} sseSource = null; }
+    mobileScheduler?.refresh();
     render(true);
   });
-  window.addEventListener('online', async () => {
-    const ok = await checkServerHealth();
-    isServerOnline = !!ok;
-    if (isServerOnline) {
-      await flushPendingOps();
-      updateFeedbackSyncStatus();
-      initSSE();
-    }
-    render(true);
-  });
+  if (!mobileSync) {
+    window.addEventListener('online', async () => {
+      const ok = await checkServerHealth();
+      isServerOnline = !!ok;
+      if (isServerOnline) {
+        await flushPendingOps();
+        updateFeedbackSyncStatus();
+        initSSE();
+      }
+      render(true);
+    });
+  }
 }
 
 document.addEventListener('keydown', e => {
@@ -10454,12 +10696,81 @@ if (typeof window !== 'undefined' && window.matchMedia) {
   if (mqDesk.addEventListener) mqDesk.addEventListener('change', onMqChange);
 }
 
-// Startup server health check & state sync (guarded against embedded/demo iframe)
-if (!embedded && !demo && typeof checkServerHealth === 'function') {
+// Startup server health check & state sync + mobile first-paint handoff
+async function restoreMobileMirrors() {
+  if (!mobileMirror) return;
+  const savedQueue = queueReady ? null : await mobileMirror.read(PENDING_OPS_KEY);
+  if (Array.isArray(savedQueue)) {
+    const merged = new Map(savedQueue.filter(op => op?.operationId).map(op => [op.operationId, op]));
+    for (const op of pendingOps) merged.set(op.operationId, op);
+    pendingOps = [...merged.values()];
+  }
+  queueReady = true;
+  savePendingOps();
+
+  const modes = ['sport', 'study'];
+  await Promise.all(modes.map(async mode => {
+    const key = draftStorageKey(mode);
+    if (getSavedDraft(mode)) return;
+    try {
+      if (localStorage.getItem(key) === 'null') return;
+    } catch {}
+    const saved = await mobileMirror.read(key);
+    if (saved?.operationId && !draftMirrorValues.has(key) && !getSavedDraft(mode)) {
+      draftMirrorValues.set(key, saved);
+    }
+  }));
+}
+
+async function syncFromMobile() {
+  if (syncRetrying) return { retry: true };
+  const online = await checkServerHealth();
+  if (!online || navigator.onLine === false) {
+    isServerOnline = false;
+    if (sseSource) { sseSource.close(); sseSource = null; }
+    return { retry: true, offline: true };
+  }
+  isServerOnline = true;
+  const sess = await serverFetch('/session');
+  if (sess && sess.status === 401) {
+    openRoomAuthDialog(sess.message || '该房间已启用邀请口令，请先登录');
+    return { retry: false, offline: false };
+  }
+  if (sess?.ok && sess.role) currentSessionRole = sess.role;
+  if (!sseSource) initSSE();
+  await flushPendingOps(null, true);
+  updateFeedbackSyncStatus();
+  if (hasActiveEditingState()) return { retry: true };
+  const remote = await serverFetch('/state');
+  if (remote?.status === 401) {
+    openRoomAuthDialog(remote.message || '请登录房间后同步云端数据');
+    return { retry: false, offline: false };
+  }
+  if (remote?.ok && !hasActiveEditingState()) {
+    state = mergeRemoteState(remote);
+    persistLocalOnly();
+    render(true);
+  }
+  return {
+    offline: remote?.status === 0,
+    retry: !remote?.ok || hasActiveEditingState() || roomPendingOps().some(op => !op.autoBlocked)
+  };
+}
+
+const mirrorsReady = restoreMobileMirrors();
+if (mobileSync && canConnectToServer()) {
+  mobileScheduler = mobileSync.createSyncScheduler({
+    sync: async () => { await mirrorsReady; return syncFromMobile(); },
+    getPending: () => roomPendingOps().length,
+    onState: mobileSync.updateSyncBadge
+  });
+  void mobileScheduler.runNow();
+} else if (mobileSync && !embedded && !demo) {
+  mobileSync.updateSyncBadge({ pending: roomPendingOps().length, offline: true });
+} else if (canConnectToServer()) {
   checkServerHealth().then(async online => {
     if (online) {
       isServerOnline = true;
-      console.log('[RUN LOG] 在线后端已连接，正在同步云端 SQLite 状态...');
       await flushPendingOps();
       const remoteState = await serverFetch('/state');
       if (remoteState && remoteState.ok) {
@@ -10473,5 +10784,47 @@ if (!embedded && !demo && typeof checkServerHealth === 'function') {
     }
   });
 }
+
+async function finishMobileStartup() {
+  const firstPaint = document.getElementById('sigma-first-paint');
+  const styles = [...document.querySelectorAll('link[data-sigma-style]')].map(link => {
+    if (link.dataset.ready) return Promise.resolve();
+    return new Promise(resolve => {
+      function settle() {
+        link.removeEventListener('load', settle);
+        link.removeEventListener('error', settle);
+        resolve();
+      }
+      link.addEventListener('load', settle);
+      link.addEventListener('error', settle);
+    });
+  });
+  let deadline;
+  await Promise.race([
+    Promise.all([mirrorsReady, ...styles]),
+    new Promise(resolve => { deadline = setTimeout(resolve, 4000); })
+  ]);
+  clearTimeout(deadline);
+  const queuedMode = firstPaint?.dataset.checkin;
+  const shouldFocusPage = firstPaint?.contains(document.activeElement);
+  if (firstPaint) firstPaint.setAttribute('aria-busy', 'false');
+  document.documentElement.classList.remove('sigma-loading');
+  if (!hasActiveEditingState()) render(true);
+  mobileCanvas?.refresh();
+  if (shouldFocusPage) document.getElementById('page')?.focus({ preventScroll: true });
+  openInitialCheckin(queuedMode);
+}
+
+const installButton = !embedded && !demo && document.getElementById('sigma-install');
+if (installButton && mobileSync) {
+  const updateInstallButton = () => { installButton.hidden = !mobileSync.canInstall(); };
+  window.addEventListener('sigma:installchange', updateInstallButton);
+  installButton.addEventListener('click', () => { void mobileSync.promptInstall(); });
+  updateInstallButton();
+}
+void finishMobileStartup();
+void mirrorsReady.then(() => {
+  if (!document.documentElement.classList.contains('sigma-loading') && !hasActiveEditingState()) render(true);
+});
 })();
 

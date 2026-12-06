@@ -1,24 +1,23 @@
-﻿version: '3.8'
-
 services:
   running-app:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     image: running-app:latest
-    container_name: running-service
-    restart: always
-    ports:
-      - "3000:3000"
+    restart: unless-stopped
+    env_file:
+      - ./server/.env
     environment:
-      - NODE_ENV=production
-      - PORT=3000
-      - HOST=0.0.0.0
-      - CORS_ORIGIN=*
-      - DEFAULT_ROOM_CODE=default
-      - DB_PATH=./data/running.sqlite
-      - UPLOAD_DIR=./uploads
-      - STATIC_DIR=../
+      NODE_ENV: production
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      DB_PATH: ./data/running.sqlite
+      UPLOAD_DIR: ./uploads
+      STATIC_DIR: ../
+    ports:
+      - "127.0.0.1:3000:3000"
     volumes:
       - ./server/data:/app/server/data
       - ./server/uploads:/app/server/uploads
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

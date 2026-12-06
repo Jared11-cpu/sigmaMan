@@ -5014,8 +5014,8 @@ dialog.receipt-dialog::backdrop {
 .checkin-modal #checkin-extras summary { cursor: pointer; padding: 12px 0; font-weight: 700; }
 .checkin-modal .ck-photo-preview { display: block; max-width: 100%; max-height: 120px; margin: 8px 0; }
 .fb-actions .fb-again { min-height: 44px; padding: 6px 12px; font: inherit; cursor: pointer; }
-@media (max-width: 360px) {
-  .checkin-modal .ck-core {
+/* Plan 3: shared check-in and receipt rules apply at every width. */
+.checkin-modal .ck-core {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
@@ -5296,7 +5296,7 @@ body.motion-paused .fb-stamp {
 }
 
 
-} /* close pre-existing unclosed @media(max-width:360px) before scoped .ck- block */
+/* Plan 3: removed accidental outer 360px wrapper; inner spacing query retained. */
 
 /* ===== [v20261127-mobile-ab] Scoped .ck- Mobile Simplification (Batch A & B) ===== */
 /* Batch A: Masthead consolidation (Brand + Date + Settings) */
@@ -6640,4 +6640,31 @@ body.motion-paused .ck-form-footer .ck-save-btn {
   flex: 1 1 auto;
   min-width: 0;
   text-align: center;
+}
+
+/* Plan 3: mobile input sizing is shared accessibility behavior in both themes.
+ * !important defeats later redesign font shorthands; large metrics stay large. */
+@media (max-width: 760px) {
+  html body :is(input,select,textarea):not(.big-input):not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="hidden"]):not([type="number"]),
+  html body :is(.rd-track-search,.note-input) { font-size: 16px !important; }
+  html body input[type="number"]:not(.big-input) { font-size: max(16px, 1em) !important; }
+  html body :is(.checkin-modal,.ck-checkin-modal,.ck-sheet,dialog,#editor) {
+    box-sizing: border-box; max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px); overflow-y: auto;
+    -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain;
+    scroll-padding-bottom: 88px;
+  }
+  html body :is(.dialog-actions,.ck-sheet-actions,.ck-submit-row) {
+    position: sticky; bottom: 0; z-index: 3; background: var(--paper);
+    padding-bottom: max(8px,env(safe-area-inset-bottom));
+  }
+  html body .checkin-modal button[type="submit"] {
+    position: sticky; bottom: 0; z-index: 3; min-height: 44px;
+  }
+  html body :is(.ck-theme-btn,.ck-settings-btn,#open-settings,.icon-button,.fb-close) {
+    min-width: 44px; min-height: 44px;
+  }
+}
+@media (max-width: 760px) {
+  html body .checkin-modal .ck-core input[type="number"] { font-size: 22px !important; }
 }

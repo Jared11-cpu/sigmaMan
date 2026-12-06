@@ -2205,3 +2205,23 @@ html[data-theme="cockpit"] body.motion-paused #modal-root .ck-checkin-modal {
 /* Coordinator integration fix: avoid double-rendered clock when runtime mirror is active */
 html[data-theme="cockpit"]:has(.progress-strip .ck-live-clock) .blue-ticker #clock { display: none !important; }
 
+
+/* Plan 3: mobile touch targets, outdoor contrast, low-power navigation. */
+@media (max-width: 760px) {
+  html[data-theme="cockpit"] {
+    --cp-line: rgba(255,255,255,.20); --cp-muted: #c4c4cc; --cp-dim: #aaaab5;
+  }
+  html[data-theme="cockpit"] :is(.ck-theme-btn,.ck-settings-btn,#open-settings,.icon-button,.fb-close,.bottom-nav button) {
+    min-width: 44px; min-height: 44px; flex-shrink: 0;
+  }
+  html[data-theme="cockpit"] :is(.ck-theme-btn,.ck-nav-label,.nav-label small,.top-status,.slash-chip,.fb-stage-tag,.ck-sync-status code) { font-size: 12px; }
+  html[data-theme="cockpit"] :is(.progress-strip,.topbar,.masthead,.ck-theme-btn,.icon-button,.fb-card,.fb-sync-detail,.fb-actions,.dialog-actions) { border-color: rgba(255,255,255,.20); }
+  html[data-theme="cockpit"] .progress-strip .live-marquee em { opacity: 1; }
+  html[data-theme="cockpit"] body:not(.embedded) .bottom-nav,
+  html[data-theme="cockpit"] .bottom-nav.ck-bottom-nav {
+    background: rgba(17,17,20,.98); border-color: rgba(255,255,255,.20);
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+  }
+  html[data-theme="cockpit"] :is(.dialog-actions,.ck-sheet-actions,.ck-submit-row) { background: #111114; }
+  html[data-theme="cockpit"] .masthead-tools { padding-inline: 4px; gap: 4px; }
+}

@@ -8,21 +8,103 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="format-detection" content="telephone=no">
 <meta name="theme-color" content="#09090b">
+<link rel="manifest" href="manifest.webmanifest?v=20261206-p3">
+<link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png?v=20261206-p3">
+<script>
+  (() => {
+    const root = document.documentElement;
+    let theme = 'cockpit';
+    try {
+      if (localStorage.getItem('sigmaman_theme') === 'warm') theme = 'warm';
+    } catch {}
+    root.dataset.theme = theme;
+    root.classList.add('sigma-loading');
+    const tc = document.querySelector('meta[name="theme-color"]');
+    if (tc) tc.setAttribute('content', theme === 'warm' ? '#f2f1e8' : '#09090b');
+  })();
+</script>
+<style>
+  html { background: #09090b; color: #fafafa; }
+  html[data-theme="warm"] { background: #f2f1e8; color: #262624; }
+  [hidden] { display: none !important; }
+  #sigma-install { width: auto !important; min-width: 44px; padding: 0 12px !important; white-space: nowrap; font-size: 12px; font-weight: 600; }
+  #sigma-first-paint { display: none; }
+  html.sigma-loading :is(.studio-left, #app, .skip-link) {
+    visibility: hidden;
+    pointer-events: none;
+  }
+  html.sigma-loading #sigma-first-paint {
+    display: grid;
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    box-sizing: border-box;
+    align-content: start;
+    overflow: auto;
+    padding: max(28px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+      max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    background: #09090b;
+    color: #fafafa;
+    font: 16px/1.5 system-ui, sans-serif;
+  }
+  html[data-theme="warm"].sigma-loading #sigma-first-paint { background: #f2f1e8; color: #262624; }
+  #sigma-first-paint > div { width: min(100%, 36rem); margin-inline: auto; }
+  #sigma-first-paint h1 { margin: 0 0 1rem; color: inherit; font: 700 1.5rem/1.15 system-ui, sans-serif; }
+  #sigma-first-paint p { margin: .75rem 0 0; color: inherit; font-size: .875rem; }
+  #sigma-first-paint .sigma-start-actions { display: grid; gap: .5rem; grid-template-columns: 1fr 1fr; }
+  #sigma-first-paint button {
+    min-height: 48px;
+    padding: .625rem;
+    border: 1px solid currentColor;
+    border-radius: .75rem;
+    background: transparent;
+    color: inherit;
+    font: 600 .9375rem/1.3 system-ui, sans-serif;
+  }
+  #sigma-first-paint button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+</style>
 <meta name="description" content="RUN & STUDY LOG · 多人竞技、学习、自律与运动综合性打卡网页。每天早起奔跑、专注学习、结伴自律。">
 <title>next_sigmaman · RUN & STUDY LOG · 运动 · 学习 · 自律竞技打卡</title>
 <link rel="icon" href="logo.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=20261128-rd4">
-<link rel="stylesheet" href="pixel-progress.css?v=20261116s4">
-<link rel="stylesheet" href="desktop.css?v=20261128-rd4">
-<link rel="stylesheet" href="redesign.css?v=20261128-rd4">
-<link rel="stylesheet" href="cockpit-core.css?v=20261203-ck1">
-<link rel="stylesheet" href="cockpit-pages.css?v=20261203-ck1">
-<script src="cockpit-theme.js?v=20261203-ck1"></script>
-<script src="pixel-progress.js?v=20261116s4" defer></script>
-<script src="shared/score.js" defer></script>
-<script src="app.js?v=20261203-ck1" defer></script>
+<link rel="stylesheet" href="style.css?v=20261206-p3" media="print" data-sigma-style onload="this.media='all';this.dataset.ready='loaded'" onerror="this.dataset.ready='failed'">
+<link rel="stylesheet" href="pixel-progress.css?v=20261206-p3" media="print" data-sigma-style onload="this.media='all';this.dataset.ready='loaded'" onerror="this.dataset.ready='failed'">
+<link rel="stylesheet" href="desktop.css?v=20261206-p3" media="print" data-sigma-style onload="this.media='all';this.dataset.ready='loaded'" onerror="this.dataset.ready='failed'">
+<link rel="stylesheet" href="redesign.css?v=20261206-p3" media="print" data-sigma-style onload="this.media='all';this.dataset.ready='loaded'" onerror="this.dataset.ready='failed'">
+<link rel="stylesheet" href="cockpit-core.css?v=20261206-p3" media="print" data-sigma-style onload="this.media='all';this.dataset.ready='loaded'" onerror="this.dataset.ready='failed'">
+<link rel="stylesheet" href="cockpit-pages.css?v=20261206-p3" media="print" data-sigma-style onload="this.media='all';this.dataset.ready='loaded'" onerror="this.dataset.ready='failed'">
+<script src="cockpit-theme.js?v=20261206-p3" defer></script>
+<script src="pixel-progress.js?v=20261206-p3" defer></script>
+<script src="shared/score.js?v=20261206-p3" defer></script>
+<script src="mobile-sync-pwa.js?v=20261206-p3" defer></script>
+<script src="mobile-ux.js?v=20261206-p3" defer></script>
+<script src="mobile-charts.js?v=20261206-p3" defer></script>
+<script src="app.js?v=20261206-p3" defer onerror="var s=document.getElementById('sigma-start-status');if(s)s.textContent='应用加载失败，请重新载入页面。';"></script>
 </head>
 <body>
+<section id="sigma-first-paint" class="cp-boot-skeleton" aria-labelledby="sigma-start-title" aria-busy="true">
+  <div>
+    <h1 id="sigma-start-title">今日打卡</h1>
+    <div class="sigma-start-actions">
+      <button type="button" data-start-checkin="sport">记运动</button>
+      <button type="button" data-start-checkin="study">记学习</button>
+    </div>
+    <p id="sigma-start-status" role="status">正在加载本机记录…</p>
+  </div>
+</section>
+<script>
+  (() => {
+    const shell = document.getElementById('sigma-first-paint');
+    if (!shell) return;
+    shell.addEventListener('click', event => {
+      const mode = event.target.closest('button[data-start-checkin]')?.dataset.startCheckin;
+      if (!mode) return;
+      shell.dataset.checkin = mode;
+      const st = document.getElementById('sigma-start-status');
+      if (st) st.textContent = mode === 'sport' ? '正在打开运动打卡…' : '正在打开学习打卡…';
+    });
+  })();
+</script>
+<noscript><p>开启 JavaScript 后即可使用打卡。</p></noscript>
 <a class="skip-link" href="#page">跳至主内容</a>
 <aside class="studio-left">
   <a href="index.html" class="studio-logo" aria-label="Become SigmaMan 首页">
@@ -51,6 +133,7 @@
     <a class="brand" href="index.html"><img src="logo.svg" alt=""> next_sigmaman</a>
     <span id="today-date"></span>
     <div class="masthead-tools ck-masthead-tools">
+      <button type="button" class="icon-button" id="sigma-install" hidden>安装应用</button>
       <button type="button" class="icon-button ck-settings-btn" id="open-settings" aria-label="设置、改名字、暂停动效与数据备份"><span aria-hidden="true">☷</span></button>
     </div>
   </div>
