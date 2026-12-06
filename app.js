@@ -5,6 +5,12 @@ const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const params = new URLSearchParams(location.search), demo = params.has('demo'), embedded = params.has('embed');
 const STORE = 'run-log-v1';
+const mobileSync = window.sigmaMobileSync;
+const mobileMirror = !demo && mobileSync?.createMirror(STORE + ':' + new URL('.', location.href).pathname);
+const draftMirrorValues = new Map();
+let mobileScheduler = null;
+let authPromptOpen = false;
+let currentSessionRole = 'member';
 const pad = n => String(n).padStart(2, '0');
 const chinaNow = () => new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai' }));
 const dateKey = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
@@ -19,6 +25,27 @@ const studyTags = ['番茄钟', '图书馆', '早读', '刷题', '复盘', '笔�
 const DEFAULT_MEMBERS = [];
 const LEGACY_SEEDED_MEMBERS = ['林舟', '陈默', '苏晴'];
 const MEMBER_PALETTE = ['#e5492b', '#203f91', '#0f766e', '#c27803', '#7c3aed', '#be185d', '#15803d', '#0369a1'];
+const WARM_PALETTE_FALLBACK = {
+  sport: '#e5492b', sportDeep: '#c9391d', sportSoft: 'rgba(229,73,43,0.11)',
+  study: '#203f91', studyDeep: '#172f70', studySoft: 'rgba(32,63,145,0.10)',
+  gold: '#e4a334', danger: '#d92d20',
+  ink: '#262624', inkMuted: '#58574f', inkDim: '#6e6d65',
+  canvasBg: '#f2f1e8', surface: '#ffffff', surface2: '#f7f6ef',
+  gridLine: 'rgba(38,38,36,0.10)', axisLine: 'rgba(38,38,36,0.55)',
+  pixelOff: '#d8d5ca', pixelOn: '#e5492b', pixelAccent: '#203f91',
+  trackFill: '#e8e5d8', trackStroke: 'rgba(38,38,36,0.14)',
+  receiptBg: '#f7f6ef', receiptBorder: '#262624'
+};
+function themePalette() {
+  return window.sigmaTheme && typeof window.sigmaTheme.palette === 'function'
+    ? window.sigmaTheme.palette()
+    : WARM_PALETTE_FALLBACK;
+}
+function activeMemberPalette() {
+  return window.sigmaTheme && typeof window.sigmaTheme.memberPalette === 'function'
+    ? window.sigmaTheme.memberPalette()
+    : MEMBER_PALETTE;
+}
 
 function defaultStudyTargets() {
   return [
@@ -439,7 +466,7 @@ const hasLocalStorage = (() => {
 })();
 
 // Register PWA Service Worker for offline static shell (never intercepts /api/*)
-if (!embedded && !demo && typeof navigator !== 'undefined' && 'serviceWorker' in navigator && location.protocol.startsWith('http')) {
+if (!embedded && !demo && typeof navigator !== 'undefined' && 'serviceWorker' in navigator && window.isSecureContext && /^https?:$/.test(location.protocol)) {
   const registerSw = () => { navigator.serviceWorker.register('sw.js').catch(() => {}); };
   if (document.readyState === 'complete') registerSw();
   else window.addEventListener('load', registerSw);
@@ -450,12 +477,20 @@ let isServerOnline = false;
 let currentRoomCode = params.get('room') || (hasLocalStorage ? (() => { try { return localStorage.getItem('running_room_code'); } catch { return null; } })() : null) || 'default';
 let sseSource = null;
 let lastSyncError = '';
-let pendingOps = (() => {
-  try { const a = JSON.parse(localStorage.getItem(PENDING_OPS_KEY) || '[]'); return Array.isArray(a) ? a : []; } catch { return []; }
-})();
+let legacyQueue = null;
+try {
+  const saved = JSON.parse(localStorage.getItem(PENDING_OPS_KEY) || 'null');
+  if (Array.isArray(saved)) legacyQueue = saved;
+} catch {}
+let pendingOps = legacyQueue || [];
+let queueReady = !mobileMirror || legacyQueue !== null;
 const inFlightOpIds = new Set();
 let syncRetrying = false;
-function savePendingOps() { try { localStorage.setItem(PENDING_OPS_KEY, JSON.stringify(pendingOps)); } catch {} }
+function savePendingOps() {
+  try { localStorage.setItem(PENDING_OPS_KEY, JSON.stringify(pendingOps)); } catch {}
+  if (queueReady) void mobileMirror?.write(PENDING_OPS_KEY, pendingOps);
+  mobileScheduler?.refresh();
+}
 function nextOpId(prefix = 'op') { return prefix + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8); }
 function roomPendingOps(room = currentRoomCode) {
   return pendingOps.filter(x => (x.roomCode || 'default') === room);
@@ -487,6 +522,7 @@ function enqueuePendingOp(op) {
   if (idx >= 0) pendingOps[idx] = { ...pendingOps[idx], ...normalized, updatedAt: Date.now() };
   else pendingOps.push(normalized);
   savePendingOps();
+  mobileScheduler?.requestRetry();
 }
 async function queueOrSendWriteOp(op) {
   enqueuePendingOp(op);
@@ -569,9 +605,11 @@ function insertLocalRecordDedup(kind, rec, data = state) {
   arr.unshift(normalized);
   return normalized;
 }
-async function flushPendingOps(onlyOpId = null) {
+async function flushPendingOps(onlyOpId = null, autoOnly = false) {
   if (!isServerOnline) return { synced: 0, failed: roomPendingOps().length };
-  const list = roomPendingOps().filter(op => !onlyOpId || op.operationId === onlyOpId);
+  const list = roomPendingOps().filter(op =>
+    (!onlyOpId || op.operationId === onlyOpId) && (!autoOnly || !op.autoBlocked)
+  );
   if (!list.length) return { synced: 0, failed: 0 };
   let synced = 0, failed = 0;
   for (const op of list) {
@@ -595,18 +633,24 @@ async function flushPendingOps(onlyOpId = null) {
         synced++;
       } else {
         const errText = (res && res.error) || '网络连接失败';
+        op.autoBlocked = res?.status >= 400 && res.status < 500 && ![408, 425, 429].includes(res.status);
         op.status = 'failed';
         op.lastError = errText;
         op.updatedAt = Date.now();
         if (res && res.status === 409) {
           op.conflict = true;
-          if (res.currentRecord) op.currentRecord = res.currentRecord;
+          if (res.currentRecord || res.serverItem) op.currentRecord = res.currentRecord || res.serverItem;
+          if (typeof res.serverVersion === 'number') op.serverVersion = res.serverVersion;
         }
         savePendingOps();
         updateLocalRecordSyncStatus(op.kind, op.operationId, op.recordId, 'failed', errText);
         lastSyncError = errText;
         failed++;
-        if (!res || res.status === 0) break;
+        if (res?.status === 401) {
+          openRoomAuthDialog(res.message || '房间口令已失效，请重新登录');
+          break;
+        }
+        if (!op.autoBlocked) break;
       }
     } finally {
       inFlightOpIds.delete(op.operationId);
@@ -812,15 +856,21 @@ async function draftPhotoIdbDel(key) {
     db.close();
   } catch {}
 }
+async function readCheckinDraftPhoto(key, operationId) {
+  const saved = await mobileMirror?.read(key);
+  if (saved?.operationId === operationId && saved?.photo) return saved.photo;
+  return draftPhotoIdbGet(key);
+}
 function draftStorageKey(mode = 'sport', room = currentRoomCode, owner = state?.name || '') {
   return STORE + '_ck_draft::' + encodeURIComponent(String(room || 'default')) + '::' + encodeURIComponent(String(owner || 'default')) + '::' + encodeURIComponent(String(mode || 'sport'));
 }
 function getSavedDraft(mode = 'sport') {
-  if (demo || !hasLocalStorage) return null;
+  if (demo || (!hasLocalStorage && !mobileMirror)) return null;
   try {
-    const raw = localStorage.getItem(draftStorageKey(mode));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
+    const key = draftStorageKey(mode);
+    const parsed = draftMirrorValues.has(key)
+      ? draftMirrorValues.get(key)
+      : JSON.parse(localStorage.getItem(key) || 'null');
     if (!parsed || typeof parsed !== 'object') return null;
     if (parsed.roomCode !== currentRoomCode || parsed.owner !== state.name || parsed.mode !== mode) return null;
     if (mode === 'study') {
@@ -833,13 +883,15 @@ function getSavedDraft(mode = 'sport') {
   } catch { return null; }
 }
 function clearSavedDraft(mode = 'sport') {
-  if (!hasLocalStorage) return;
+  if (demo || (!hasLocalStorage && !mobileMirror)) return;
   const key = draftStorageKey(mode);
-  try { localStorage.removeItem(key); } catch {}
+  try { localStorage.setItem(key, 'null'); } catch {}
+  draftMirrorValues.set(key, null);
+  void mobileMirror?.write(key, null);
   draftPhotoIdbDel(key);
 }
 function persistCheckinDraft(d = draft, s = step) {
-  if (!d || demo || !hasLocalStorage) return;
+  if (!d || demo || (!hasLocalStorage && !mobileMirror)) return;
   const key = draftStorageKey(d.mode);
   const isDataPhoto = typeof d.photo === 'string' && d.photo.startsWith('data:image/');
   const payload = {
@@ -869,8 +921,22 @@ function persistCheckinDraft(d = draft, s = step) {
   try {
     localStorage.setItem(key, JSON.stringify(payload));
   } catch {}
-  if (isDataPhoto) draftPhotoIdbPut(key, d.photo);
-  else draftPhotoIdbDel(key);
+  if (mobileMirror) {
+    const snapshot = { ...payload, photo: d.photo || '', photoInIdb: false };
+    draftMirrorValues.set(key, snapshot);
+    void mobileMirror.write(key, snapshot).then(storage => {
+      if (draftMirrorValues.get(key) !== snapshot) return;
+      if (isDataPhoto) {
+        if (!storage) draftPhotoIdbPut(key, snapshot.photo);
+      } else {
+        draftPhotoIdbDel(key);
+      }
+    });
+  } else if (isDataPhoto) {
+    draftPhotoIdbPut(key, d.photo);
+  } else {
+    draftPhotoIdbDel(key);
+  }
 }
 function setDraftStudySeconds(sec) {
   draft.seconds = Math.max(60, Math.min(16 * 3600, Math.round(sec)));
@@ -914,18 +980,65 @@ function photoTicketLabel(d) {
   return d.photoStorage === 'local-fallback' ? '仅存本机（上传降级）' : '仅存当前浏览器';
 }
 
+function canConnectToServer() {
+  return !embedded && !demo && !location.hostname.endsWith('.github.io') &&
+    (location.protocol === 'https:' || location.protocol === 'http:') && !window.mausbot;
+}
+function fetchApi(input, options, readResponse) {
+  return mobileSync
+    ? mobileSync.fetchWithTimeout(input, options, 10000, readResponse)
+    : fetch(input, options).then(readResponse);
+}
 async function checkServerHealth() {
-  if (embedded || demo) return false;
-  if (location.hostname.endsWith('.github.io')) return false;
-  if (typeof location !== 'undefined' && (location.protocol === 'file:' || location.origin === 'null' || window.mausbot)) return false;
+  if (!canConnectToServer()) return false;
   try {
-    const res = await fetch('/api/health?roomCode=' + encodeURIComponent(currentRoomCode), { cache: 'no-cache' });
-    if (!res.ok) return false;
-    const json = await res.json();
-    return json && json.status === 'ok';
+    return await fetchApi(
+      '/api/health?room=' + encodeURIComponent(currentRoomCode),
+      { cache: 'no-cache' },
+      async response => response.ok && (await response.json())?.status === 'ok'
+    );
   } catch {
     return false;
   }
+}
+
+function openRoomAuthDialog(reasonText = '') {
+  if (authPromptOpen || embedded || demo) return;
+  authPromptOpen = true;
+  const html = '<div class="cp-auth-card">'
+    + (reasonText ? '<p class="cp-auth-reason">' + esc(reasonText) + '</p>' : '')
+    + '<div class="field-group"><label for="auth-room-code">房间代号</label><input id="auth-room-code" value="' + esc(currentRoomCode) + '" autocomplete="off" required></div>'
+    + '<div class="field-group"><label for="auth-person-name">你的名字</label><input id="auth-person-name" value="' + esc(state?.name || '') + '" maxlength="20" required></div>'
+    + '<div class="field-group"><label for="auth-passcode">房间邀请码 / 房主口令</label><input id="auth-passcode" type="password" placeholder="输入房间邀请码（房主输入房主口令）" autocomplete="current-password" required></div>'
+    + '</div>';
+  openEditor('登录联机房间', html, async () => {
+    const room = ($('#auth-room-code')?.value || '').trim() || currentRoomCode;
+    const person = ($('#auth-person-name')?.value || '').trim() || state?.name || '';
+    const passcode = ($('#auth-passcode')?.value || '').trim();
+    if (!passcode) { toast('请输入房间邀请码或房主口令'); return false; }
+    const res = await serverFetch('/session', 'POST', { room, person, passcode });
+    if (!res || !res.ok) {
+      toast(res?.error || '口令验证失败，请重试');
+      return false;
+    }
+    currentRoomCode = res.roomCode || room;
+    currentSessionRole = res.role || 'member';
+    try { localStorage.setItem('running_room_code', currentRoomCode); } catch {}
+    if (res.person && state) state.name = res.person;
+    roomPendingOps().forEach(op => { if (op.autoBlocked && !op.conflict) op.autoBlocked = false; });
+    savePendingOps();
+    authPromptOpen = false;
+    toast('已登录房间（' + (currentSessionRole === 'owner' ? '房主' : '成员') + '）');
+    if (mobileScheduler) void mobileScheduler.runNow();
+    else {
+      await flushPendingOps();
+      const latest = await serverFetch('/state');
+      if (latest?.ok) { state = mergeRemoteState(latest); persistLocalOnly(); render(true); }
+      initSSE();
+    }
+  }, '登录并同步 →');
+  const dlg = $('#editor');
+  if (dlg) dlg.addEventListener('close', () => { authPromptOpen = false; }, { once: true });
 }
 
 async function serverFetch(endpoint, method = 'GET', data = null) {
@@ -937,14 +1050,19 @@ async function serverFetch(endpoint, method = 'GET', data = null) {
   if (data && !(data instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
   }
-  const opts = { method, headers, cache: 'no-cache' };
+  const opts = { method, headers, cache: 'no-cache', credentials: 'same-origin' };
   if (data) {
     opts.body = (data instanceof FormData) ? data : JSON.stringify(data);
   }
   try {
-    const res = await fetch('/api' + endpoint, opts);
-    let json = {};
-    try { json = await res.json(); } catch {}
+    const { res, json } = await fetchApi('/api' + endpoint, opts, async res => {
+      try {
+        return { res, json: await res.json() };
+      } catch (error) {
+        if (error.name === 'AbortError') throw error;
+        return { res, json: {} };
+      }
+    });
     if (!res.ok) {
       const errMsg = json.error || json.message || ('请求失败 (' + res.status + ')');
       if (method !== 'GET') lastSyncError = errMsg;
@@ -974,7 +1092,7 @@ function initSSE() {
   if (embedded || demo || !isServerOnline || typeof EventSource === 'undefined') return;
   if (sseSource) sseSource.close();
   try {
-    sseSource = new EventSource('/api/events?roomCode=' + encodeURIComponent(currentRoomCode));
+    sseSource = new EventSource('/api/events?room=' + encodeURIComponent(currentRoomCode));
     sseSource.addEventListener('state_change', async ev => {
       let evt = null;
       try { evt = ev && ev.data ? JSON.parse(ev.data) : null; } catch {}
@@ -987,15 +1105,26 @@ function initSSE() {
         return;
       }
       const sinceRev = Number(state.dataVersion) || 0;
-      const diffRes = await serverFetch('/changes?room=' + encodeURIComponent(currentRoomCode) + '&since=' + sinceRev);
+      const diffRes = await serverFetch('/changes?room=' + encodeURIComponent(currentRoomCode) + '&since=' + sinceRev + '&limit=100');
       if (diffRes && diffRes.ok) {
-        if (!diffRes.hasChanges) return;
         if (diffRes.state) {
           state = mergeRemoteState(diffRes.state);
+          if (typeof diffRes.nextSince === 'number') state.dataVersion = diffRes.nextSince;
           persistLocalOnly();
           render(true);
           return;
         }
+        if (diffRes.resetRequired) {
+          const snapRes = await serverFetch('/changes?room=' + encodeURIComponent(currentRoomCode) + '&since=0&includeSnapshot=1');
+          if (snapRes?.ok && snapRes.state) {
+            state = mergeRemoteState(snapRes.state);
+            if (typeof snapRes.nextSince === 'number') state.dataVersion = snapRes.nextSince;
+            persistLocalOnly();
+            render(true);
+            return;
+          }
+        }
+        if (Array.isArray(diffRes.changes) && diffRes.changes.length === 0 && !diffRes.hasMore) return;
       }
       const remoteState = await serverFetch('/state');
       if (remoteState && remoteState.ok) {
@@ -1007,7 +1136,7 @@ function initSSE() {
     sseSource.onerror = () => {
       sseSource.close();
       sseSource = null;
-      setTimeout(initSSE, 10000);
+      setTimeout(() => { if (!sseSource) initSSE(); }, 10000);
     };
   } catch (err) {
     console.warn('[SSE] EventSource init failed:', err);
@@ -1053,6 +1182,7 @@ function persist(syncPlans = false) {
       endpoint: '/plans',
       method: 'PATCH',
       payload: {
+        baseVersion: Number(state.dataVersion) || 1,
         goal: state.goal,
         days: state.days,
         studyGoal: state.studyGoal,
@@ -1076,7 +1206,8 @@ function toast(message) {
 function allMembers() { return [state.name, ...state.members]; }
 function memberColor(name) {
   const idx = allMembers().indexOf(name);
-  return MEMBER_PALETTE[Math.max(0, idx) % MEMBER_PALETTE.length];
+  const pal = activeMemberPalette();
+  return pal[Math.max(0, idx) % pal.length];
 }
 function total(records = state.records) { return records.reduce((s, r) => s + r.km, 0); }
 function totalStudySeconds(records = state.studyRecords) { return records.reduce((s, r) => s + studySecondsOf(r), 0); }
@@ -1307,6 +1438,48 @@ function updateHeader() {
     const liveChunks = liveItems.map(t => '<span>' + esc(t) + '</span><em>◆</em>').join('');
     liveMarquee.innerHTML = marqueeTrackMarkup(liveChunks);
   }
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.syncSummaryBar === 'function') {
+    const ops = roomPendingOps();
+    const failedCount = ops.filter(x => x.status === 'failed').length;
+    const syncKey = failedCount ? 'failed' : (ops.length ? (isServerOnline ? 'pending' : 'local') : (isServerOnline ? 'synced' : 'local'));
+    const syncLabel = failedCount ? ('失败 ' + failedCount) : (ops.length ? ('待同步 ' + ops.length) : (isServerOnline ? '已同步' : '仅本机'));
+    const activePerspective = (chartPersonFilter && chartPersonFilter !== 'all' && allMembers().includes(chartPersonFilter)) ? chartPersonFilter : state.name;
+    const rsToday = todaySportSummary(activePerspective);
+    const ssToday = todayStudySummary(activePerspective);
+    window.sigmaMobileUX.syncSummaryBar({
+      activeMember: activePerspective,
+      activeColor: memberColor(activePerspective),
+      brief: '今日跑 ' + rsToday.km.toFixed(1) + 'km · 学 ' + ssToday.hours.toFixed(1) + 'h · 自律 ' + hb.done + '/' + hb.total,
+      syncKey,
+      syncLabel,
+      members: allMembers().map(m => {
+        const mr = todaySportSummary(m), ms = todayStudySummary(m);
+        return {
+          name: m,
+          isSelf: m === state.name,
+          color: memberColor(m),
+          meta: '今日 ' + mr.km.toFixed(1) + 'km / ' + ms.hours.toFixed(1) + 'h'
+        };
+      }),
+      onSelectMember: chosen => {
+        if (chosen === state.name) {
+          chartPersonFilter = 'all';
+          recordPersonFilter = 'mine';
+        } else {
+          chartPersonFilter = chosen;
+          recordPersonFilter = 'all';
+        }
+        selectedNodeKey = '';
+        render(true);
+        toast('已切换视角：' + chosen);
+      },
+      onAddMember: () => {
+        const addBtn = document.querySelector('[data-action="add-person"]');
+        if (addBtn) addBtn.click();
+        else openSettingsDialog();
+      }
+    });
+  }
 }
 
 function tick() {
@@ -1468,37 +1641,45 @@ function studyRadarAxes(person = state.name) {
 }
 
 function homeBlueprintStudySvg() {
+  const pal = themePalette();
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
   const axes = studyRadarAxes(state.name);
   const topRival = state.members[0] ? studyRadarAxes(state.members[0]) : null;
   const avgRadar = Math.round(axes.reduce((s, a) => s + a.val, 0) / axes.length);
   const rivalAvg = topRival ? Math.round(topRival.reduce((s, a) => s + a.val, 0) / topRival.length) : null;
-  const axColors = ['#203f91', '#e5492b', '#e4a334', '#262624'];
+  const axColors = [pal.study, pal.sport, pal.gold, pal.inkMuted];
 
   const cx = 85, cy = 103, R = 46;
-  const dialRing = PixelProgressBar.buildRingLayers({ progress: avgRadar, cx, cy, radius: R, thickness: 18, variant: 'blue' });
-  const rivalRing = rivalAvg !== null ? PixelProgressBar.buildRingLayers({ progress: rivalAvg, cx, cy, radius: 31, thickness: 12, variant: 'orange' }) : null;
+  const dialRing = PixelProgressBar.buildRingLayers({
+    progress: avgRadar, cx, cy, radius: R, thickness: 18, variant: 'blue',
+    colors: isCk ? { c1: pal.studyDeep, c2: pal.study, c3: '#bae6fd' } : undefined
+  });
+  const rivalRing = rivalAvg !== null ? PixelProgressBar.buildRingLayers({
+    progress: rivalAvg, cx, cy, radius: 31, thickness: 12, variant: 'orange',
+    colors: isCk ? { c1: pal.sportDeep, c2: pal.sport, c3: '#6ee7b7' } : undefined
+  }) : null;
   const dialTicks = Array.from({ length: 24 }, (_, i) => {
     const ang = (i / 24) * Math.PI * 2 - Math.PI / 2;
     const r1 = R + 11, r2 = i % 6 === 0 ? R + 16 : R + 13.5;
     return '<line x1="' + (cx + r1 * Math.cos(ang)).toFixed(1) + '" y1="' + (cy + r1 * Math.sin(ang)).toFixed(1)
       + '" x2="' + (cx + r2 * Math.cos(ang)).toFixed(1) + '" y2="' + (cy + r2 * Math.sin(ang)).toFixed(1)
-      + '" stroke="' + (i % 6 === 0 ? '#203F91' : '#BDB6AA') + '" stroke-width="' + (i % 6 === 0 ? '1.3' : '.75') + '"/>';
+      + '" stroke="' + (i % 6 === 0 ? pal.study : pal.axisLine) + '" stroke-width="' + (i % 6 === 0 ? '1.3' : '.75') + '"/>';
   }).join('');
 
   const dialPanel = '<g class="bp-hit" data-action="go-view" data-value="study" role="button" tabindex="0" style="cursor:pointer">'
     + '<defs>' + dialRing.defs + (rivalRing ? rivalRing.defs : '') + '</defs>'
-    + '<rect x="14" y="14" width="142" height="178" fill="#f7f6ef" stroke="#262624" stroke-width="1.4"/>'
-    + '<rect x="14" y="14" width="142" height="18" fill="#1a1a18"/>'
-    + '<text x="22" y="26" style="font:700 8px var(--mono);fill:#e4a334;letter-spacing:.7px">STUDY POWER INDEX</text>'
+    + '<rect x="14" y="14" width="142" height="178" fill="' + pal.surface + '" stroke="' + (isCk ? pal.trackStroke : '#262624') + '" stroke-width="1.4"/>'
+    + '<rect x="14" y="14" width="142" height="18" fill="' + (isCk ? pal.surface2 : '#1a1a18') + '"/>'
+    + '<text x="22" y="26" style="font:700 8px var(--mono);fill:' + pal.gold + ';letter-spacing:.7px">STUDY POWER INDEX</text>'
     + dialTicks
     + dialRing.markup
     + (rivalRing ? rivalRing.markup : '')
-    + '<text x="' + cx + '" y="' + (cy + 5) + '" text-anchor="middle" style="font:900 26px var(--sans);fill:#203F91;letter-spacing:-1px">' + avgRadar + '<tspan style="font:700 10px var(--mono);fill:#262624">%</tspan></text>'
-    + '<text x="' + cx + '" y="' + (cy + 18) + '" text-anchor="middle" style="font:700 7.5px var(--mono);fill:#6e6d65">4D 综合指数</text>'
-    + '<line x1="22" y1="168" x2="148" y2="168" stroke="#d3d1c7" stroke-width="1"/>'
-    + '<text x="22" y="182" style="font:700 8px var(--mono);fill:#203F91">■ ' + esc(state.name) + ' ' + avgRadar + '%</text>'
-    + (topRival ? '<text x="148" y="182" text-anchor="end" style="font:700 8px var(--mono);fill:#E5492B">' + esc(state.members[0].slice(0, 4)) + ' ' + rivalAvg + '%</text>'
-      : '<text x="148" y="182" text-anchor="end" style="font:700 7.5px var(--mono);fill:#6e6d65">点卡进学习 →</text>')
+    + '<text x="' + cx + '" y="' + (cy + 5) + '" text-anchor="middle" style="font:900 26px var(--sans);fill:' + pal.study + ';letter-spacing:-1px">' + avgRadar + '<tspan style="font:700 10px var(--mono);fill:' + pal.ink + '">%</tspan></text>'
+    + '<text x="' + cx + '" y="' + (cy + 18) + '" text-anchor="middle" style="font:700 7.5px var(--mono);fill:' + pal.inkDim + '">4D 综合指数</text>'
+    + '<line x1="22" y1="168" x2="148" y2="168" stroke="' + pal.gridLine + '" stroke-width="1"/>'
+    + '<text x="22" y="182" style="font:700 8px var(--mono);fill:' + pal.study + '">■ ' + esc(state.name) + ' ' + avgRadar + '%</text>'
+    + (topRival ? '<text x="148" y="182" text-anchor="end" style="font:700 8px var(--mono);fill:' + pal.sport + '">' + esc(state.members[0].slice(0, 4)) + ' ' + rivalAvg + '%</text>'
+      : '<text x="148" y="182" text-anchor="end" style="font:700 7.5px var(--mono);fill:' + pal.inkDim + '">点卡进学习 →</text>')
     + '</g>';
 
   const rowsHtml = axes.map((ax, i) => {
@@ -1509,31 +1690,33 @@ function homeBlueprintStudySvg() {
     const blocks = Array.from({ length: segs }, (_, si) => {
       const bx = barX + si * (segW + segGap), on = si < filledSegs;
       return '<rect x="' + bx.toFixed(1) + '" y="' + barY + '" width="' + segW.toFixed(1) + '" height="' + barH
-        + '" fill="' + (on ? clr : '#FFFFFF') + '" stroke="' + (on ? clr : '#D6D0C6') + '" stroke-width=".6" opacity="' + (on ? (si % 2 === 0 ? '1' : '.86') : '1') + '"/>';
+        + '" fill="' + (on ? clr : (isCk ? pal.trackFill : '#FFFFFF')) + '" stroke="' + (on ? clr : (isCk ? pal.trackStroke : '#D6D0C6')) + '" stroke-width=".6" opacity="' + (on ? (si % 2 === 0 ? '1' : '.86') : '1') + '"/>';
     }).join('');
     const rivalVal = topRival ? topRival[i].val : null;
     const rivalX = rivalVal !== null ? (barX + (Math.min(100, rivalVal) / 100) * barW) : 0;
     return '<g class="bp-hit study-pillar-row ' + (isSel ? 'is-selected' : '') + '" data-action="radar-axis" data-value="' + ax.key + '" role="button" tabindex="0" style="cursor:pointer">'
-      + '<rect x="164" y="' + y + '" width="264" height="40" fill="' + (isSel ? '#ffffff' : '#f7f6ef') + '" stroke="' + (isSel ? '#1a1a18' : '#bdbab0') + '" stroke-width="' + (isSel ? '1.8' : '1') + '"/>'
+      + '<rect x="164" y="' + y + '" width="264" height="40" fill="' + (isSel ? (isCk ? pal.surface2 : '#ffffff') : pal.surface) + '" stroke="' + (isSel ? pal.ink : (isCk ? pal.trackStroke : '#bdbab0')) + '" stroke-width="' + (isSel ? '1.8' : '1') + '"/>'
       + '<rect x="164" y="' + y + '" width="4" height="40" fill="' + clr + '"/>'
-      + '<text x="175" y="' + (y + 15.5) + '" style="font:800 10.5px var(--body);fill:' + (isSel ? '#e5492b' : '#1a1a18') + '">0' + (i + 1) + ' ' + ax.key + '</text>'
-      + '<text x="266" y="' + (y + 15.5) + '" style="font:600 8.5px var(--mono);fill:#6e6d65">' + esc(ax.sub) + '</text>'
+      + '<text x="175" y="' + (y + 15.5) + '" style="font:800 10.5px var(--body);fill:' + (isSel ? pal.sport : pal.ink) + '">0' + (i + 1) + ' ' + ax.key + '</text>'
+      + '<text x="266" y="' + (y + 15.5) + '" style="font:600 8.5px var(--mono);fill:' + pal.inkDim + '">' + esc(ax.sub) + '</text>'
       + '<text x="420" y="' + (y + 16) + '" text-anchor="end" style="font:900 13px var(--mono);fill:' + clr + '">' + ax.val + '%</text>'
       + blocks
-      + (rivalVal !== null ? '<line x1="' + rivalX.toFixed(1) + '" y1="' + (barY - 2) + '" x2="' + rivalX.toFixed(1) + '" y2="' + (barY + barH + 2) + '" stroke="#e5492b" stroke-width="2"/>' : '')
+      + (rivalVal !== null ? '<line x1="' + rivalX.toFixed(1) + '" y1="' + (barY - 2) + '" x2="' + rivalX.toFixed(1) + '" y2="' + (barY + barH + 2) + '" stroke="' + pal.sport + '" stroke-width="2"/>' : '')
       + '</g>';
   }).join('');
 
   return '<svg class="track-svg study-radar-svg" viewBox="0 0 440 218" role="img" aria-label="学习时间、任务完成度、努力程度、自律时间四维像素遥测面板">'
-    + '<defs><pattern id="study-minor-grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0V22" fill="none" stroke="#9997" stroke-width=".25"/></pattern>'
-    + '<linearGradient id="study-dial-grad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#203f91"/><stop offset="55%" stop-color="#4774eb"/><stop offset="100%" stop-color="#e5492b"/></linearGradient>'
-    + '<pattern id="study-px-overlay" width="6" height="6" patternUnits="userSpaceOnUse"><rect x="0" y="0" width="3" height="3" fill="#f7f6ef" opacity=".24"/><rect x="3" y="3" width="3" height="3" fill="#e4a334" opacity=".24"/></pattern></defs>'
+    + '<defs><pattern id="study-minor-grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0V22" fill="none" stroke="' + (isCk ? 'rgba(255,255,255,0.08)' : '#9997') + '" stroke-width=".25"/></pattern>'
+    + '<linearGradient id="study-dial-grad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="' + pal.study + '"/><stop offset="55%" stop-color="' + pal.studyDeep + '"/><stop offset="100%" stop-color="' + pal.sport + '"/></linearGradient>'
+    + '<pattern id="study-px-overlay" width="6" height="6" patternUnits="userSpaceOnUse"><rect x="0" y="0" width="3" height="3" fill="' + pal.surface2 + '" opacity=".24"/><rect x="3" y="3" width="3" height="3" fill="' + pal.gold + '" opacity=".24"/></pattern></defs>'
     + '<rect x="8" y="3" width="424" height="210" fill="url(#study-minor-grid)" opacity=".32" pointer-events="none" style="pointer-events:none"/>'
     + '<path class="cross" d="M12 7V19M6 13H18M428 7V19M422 13H434"/>'
     + dialPanel + rowsHtml + '</svg>';
 }
 
 function track() {
+  const pal = themePalette();
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
   const done = runToday(), sDone = studyToday();
   const members = allMembers();
   const trackRoster = members.map((m, idx) => {
@@ -1553,9 +1736,9 @@ function track() {
     const isMe = idx === 0;
     return '<g class="bp-hit track-runner-pin" data-action="checkin" data-mode="sport" data-person="' + esc(m) + '" role="button" tabindex="0">'
       + (isMe ? '<circle class="runner-pulse" cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="27"/><circle class="runner-pulse" cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="19" style="animation-delay:-1.2s"/>' : '')
-      + '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + (isMe ? 15.5 : 12.5) + '" fill="' + clr + '" stroke="#f2f1e8" stroke-width="2.2"/>'
+      + '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + (isMe ? 15.5 : 12.5) + '" fill="' + clr + '" stroke="' + pal.canvasBg + '" stroke-width="2.2"/>'
       + '<text class="track-name" x="' + cx.toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="middle" style="font-size:' + (isMe ? 11.5 : 10) + 'px">' + esc(m.slice(0, 1)) + '</text>'
-      + (mDone ? '<circle cx="' + (cx + (isMe ? 13 : 10)).toFixed(1) + '" cy="' + (cy - (isMe ? 12 : 9)).toFixed(1) + '" r="6" fill="#262624" stroke="#f2f1e8" stroke-width="1.3"/><text x="' + (cx + (isMe ? 13 : 10)).toFixed(1) + '" y="' + (cy - (isMe ? 9.2 : 6.2)).toFixed(1) + '" text-anchor="middle" style="font:800 7.5px var(--mono);fill:#e4a334">✓</text>' : '')
+      + (mDone ? '<circle cx="' + (cx + (isMe ? 13 : 10)).toFixed(1) + '" cy="' + (cy - (isMe ? 12 : 9)).toFixed(1) + '" r="6" fill="' + (isCk ? pal.surface2 : '#262624') + '" stroke="' + pal.canvasBg + '" stroke-width="1.3"/><text x="' + (cx + (isMe ? 13 : 10)).toFixed(1) + '" y="' + (cy - (isMe ? 9.2 : 6.2)).toFixed(1) + '" text-anchor="middle" style="font:800 7.5px var(--mono);fill:' + pal.gold + '">✓</text>' : '')
       + (!isMe ? '<text x="' + tagX.toFixed(1) + '" y="' + tagY.toFixed(1) + '" text-anchor="' + tagAnchor + '" style="font:700 8px var(--mono);fill:' + clr + '">' + esc(m) + ' ' + mKm.toFixed(0) + 'k</text>' : '')
       + '</g>';
   }).join('');
@@ -1563,9 +1746,9 @@ function track() {
   const trackBody = homeBpMode === 'study'
     ? homeBlueprintStudySvg()
     : '<svg class="track-svg" viewBox="0 0 440 215" role="img" aria-label="多人晨跑操场轨道"><defs>'
-      + '<pattern id="minor-grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0V22" fill="none" stroke="#9997" stroke-width=".25"/></pattern>'
-      + '<pattern id="turf-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)"><path d="M0 0V8" stroke="#5b6a4e" stroke-opacity=".11" stroke-width="1"/></pattern>'
-      + '<pattern id="finish-check" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="#262624"/><rect x="2" y="2" width="2" height="2" fill="#262624"/></pattern>'
+      + '<pattern id="minor-grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0V22" fill="none" stroke="' + (isCk ? 'rgba(255,255,255,0.08)' : '#9997') + '" stroke-width=".25"/></pattern>'
+      + '<pattern id="turf-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)"><path d="M0 0V8" stroke="' + (isCk ? pal.sport : '#5b6a4e') + '" stroke-opacity="' + (isCk ? '.07' : '.11') + '" stroke-width="1"/></pattern>'
+      + '<pattern id="finish-check" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="' + pal.ink + '"/><rect x="2" y="2" width="2" height="2" fill="' + pal.ink + '"/></pattern>'
       + '</defs>'
       + '<rect x="8" y="3" width="424" height="205" fill="url(#minor-grid)" opacity=".36"/>'
       + '<rect class="track-surface" x="72" y="39" width="296" height="137" rx="68.5"/>'
@@ -1580,9 +1763,9 @@ function track() {
       + '<circle class="lane" cx="221" cy="108" r="10"/>'
       + '<path class="cross" d="M18 11V31M8 21H28M415 11V31M405 21H425M18 183V203M8 193H28M415 183V203M405 193H425"/>'
       + '<text x="202" y="198">' + (members.length === 1 ? 'START · 像素竞技场' : ('START · ' + members.length + '人像素竞技')) + '</text>'
-      + '<g class="orbit-runner orbit-trail-2" aria-hidden="true"><circle r="3" fill="#e4a334"/></g>'
-      + '<g class="orbit-runner orbit-trail-1" aria-hidden="true"><circle r="4.5" fill="#e5492b"/></g>'
-      + '<g class="orbit-runner" aria-hidden="true"><circle r="6" fill="#ff5a2f" stroke="#f2f1e8" stroke-width="2"/><circle r="11" fill="none" stroke="#38bdf8" opacity=".55"/></g>'
+      + '<g class="orbit-runner orbit-trail-2" aria-hidden="true"><circle r="3" fill="' + pal.gold + '"/></g>'
+      + '<g class="orbit-runner orbit-trail-1" aria-hidden="true"><circle r="4.5" fill="' + pal.sport + '"/></g>'
+      + '<g class="orbit-runner" aria-hidden="true"><circle r="6" fill="' + (isCk ? pal.sport : '#ff5a2f') + '" stroke="' + pal.canvasBg + '" stroke-width="2"/><circle r="11" fill="none" stroke="' + pal.study + '" opacity=".55"/></g>'
       + trackRoster
       + '</svg>';
 
@@ -1839,16 +2022,18 @@ function home() {
 
 /* ---------- Architectural Telemetry Blueprint SVG (Clickable 3-Ring Telemetry) ---------- */
 function progressBlueprint(sportPct, studyPct, habitPct, mt, stH, pacePct) {
+  const pal = themePalette();
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
   const cx = 114, cy = 110;
   const ringsCfg = [
-    { key: 'sport', label: '运动 MOVE', short: 'MOVE', r: 84, w: 18, pct: sportPct, c1: '#E5492B', c2: '#F28263', c3: '#FFE0D4', variant: 'orange', valText: mt.toFixed(1) + ' / ' + state.goal + ' km', paceText: sportPct >= pacePct ? '领先时间线 +' + (sportPct - pacePct) + '%' : '距时间线差 ' + Math.max(0, pacePct - sportPct) + '%', ctaLabel: '运动打卡 →', ctaAction: 'checkin', ctaMode: 'sport' },
-    { key: 'study', label: '学习 STUDY', short: 'STUDY', r: 61, w: 18, pct: studyPct, c1: '#203F91', c2: '#4A74E8', c3: '#D4E3FF', variant: 'blue', valText: stH.toFixed(1) + ' / ' + state.studyGoal + ' h', paceText: studyPct >= pacePct ? '专注超前 +' + (studyPct - pacePct) + '%' : '距时间线差 ' + Math.max(0, pacePct - studyPct) + '%', ctaLabel: '学习专注 →', ctaAction: 'checkin', ctaMode: 'study' },
-    { key: 'habit', label: '自律 HABIT', short: 'HABIT', r: 38, w: 18, pct: habitPct, c1: '#D48817', c2: '#E4A334', c3: '#FFF0C2', variant: 'gold', valText: '7日均 ' + habitPct + '%', paceText: '双轨连胜 ' + dualStreak() + ' 天', ctaLabel: '自律清单 →', ctaAction: 'go-view', ctaView: 'people' }
+    { key: 'sport', label: '运动 MOVE', short: 'MOVE', r: 84, w: 18, pct: sportPct, c1: isCk ? pal.sport : '#E5492B', c2: isCk ? pal.sportDeep : '#F28263', c3: isCk ? '#6ee7b7' : '#FFE0D4', variant: 'orange', valText: mt.toFixed(1) + ' / ' + state.goal + ' km', paceText: sportPct >= pacePct ? '领先时间线 +' + (sportPct - pacePct) + '%' : '距时间线差 ' + Math.max(0, pacePct - sportPct) + '%', ctaLabel: '运动打卡 →', ctaAction: 'checkin', ctaMode: 'sport' },
+    { key: 'study', label: '学习 STUDY', short: 'STUDY', r: 61, w: 18, pct: studyPct, c1: isCk ? pal.study : '#203F91', c2: isCk ? pal.studyDeep : '#4A74E8', c3: isCk ? '#bae6fd' : '#D4E3FF', variant: 'blue', valText: stH.toFixed(1) + ' / ' + state.studyGoal + ' h', paceText: studyPct >= pacePct ? '专注超前 +' + (studyPct - pacePct) + '%' : '距时间线差 ' + Math.max(0, pacePct - studyPct) + '%', ctaLabel: '学习专注 →', ctaAction: 'checkin', ctaMode: 'study' },
+    { key: 'habit', label: '自律 HABIT', short: 'HABIT', r: 38, w: 18, pct: habitPct, c1: isCk ? pal.gold : '#D48817', c2: isCk ? '#d97706' : '#E4A334', c3: isCk ? '#fde68a' : '#FFF0C2', variant: 'gold', valText: '7日均 ' + habitPct + '%', paceText: '双轨连胜 ' + dualStreak() + ' 天', ctaLabel: '自律清单 →', ctaAction: 'go-view', ctaView: 'people' }
   ];
   const activeCfg = ringsCfg.find(x => x.key === bpFocus) || ringsCfg[0];
   const degreeTicks = Array.from({ length: 36 }, (_, i) => {
     const ang = (i / 36) * Math.PI * 2 - Math.PI / 2, r1 = 97, r2 = i % 3 === 0 ? 103 : 100;
-    return '<line x1="' + (cx + r1 * Math.cos(ang)).toFixed(1) + '" y1="' + (cy + r1 * Math.sin(ang)).toFixed(1) + '" x2="' + (cx + r2 * Math.cos(ang)).toFixed(1) + '" y2="' + (cy + r2 * Math.sin(ang)).toFixed(1) + '" stroke="' + (i % 9 === 0 ? '#D97757' : '#BDB6AA') + '" stroke-width="' + (i % 9 === 0 ? '1.3' : '.75') + '"/>';
+    return '<line x1="' + (cx + r1 * Math.cos(ang)).toFixed(1) + '" y1="' + (cy + r1 * Math.sin(ang)).toFixed(1) + '" x2="' + (cx + r2 * Math.cos(ang)).toFixed(1) + '" y2="' + (cy + r2 * Math.sin(ang)).toFixed(1) + '" stroke="' + (i % 9 === 0 ? (isCk ? pal.gold : '#D97757') : pal.axisLine) + '" stroke-width="' + (i % 9 === 0 ? '1.3' : '.75') + '"/>';
   }).join('');
 
   let allDefs = '';
@@ -1868,7 +2053,7 @@ function progressBlueprint(sportPct, studyPct, habitPct, mt, stH, pacePct) {
       + '<circle class="apple-ring-hit" cx="' + cx + '" cy="' + cy + '" r="' + rg.r + '" fill="none" stroke="transparent" stroke-width="' + (rg.w + 8) + '"/>'
       + layers.markup
       + '<circle class="apple-ring-arc" cx="' + cx + '" cy="' + cy + '" r="' + rg.r + '" fill="none" stroke="transparent" stroke-width="' + rg.w + '" stroke-dasharray="' + dash.toFixed(1) + ' ' + circ.toFixed(1) + '" transform="rotate(-90 ' + cx + ' ' + cy + ')"/>'
-      + '<line class="apple-ring-start" x1="' + cx + '" y1="' + (cy - rg.r - rg.w / 2) + '" x2="' + cx + '" y2="' + (cy - rg.r + rg.w / 2) + '" stroke="#F4D0C3" stroke-width="1.3" opacity="0.7" pointer-events="none"/>'
+      + '<line class="apple-ring-start" x1="' + cx + '" y1="' + (cy - rg.r - rg.w / 2) + '" x2="' + cx + '" y2="' + (cy - rg.r + rg.w / 2) + '" stroke="' + (isCk ? pal.ink : '#F4D0C3') + '" stroke-width="1.3" opacity="0.7" pointer-events="none"/>'
       + '</g>';
   }).join('');
 
@@ -1878,12 +2063,12 @@ function progressBlueprint(sportPct, studyPct, habitPct, mt, stH, pacePct) {
   return '<div class="blueprint-panel apple-rings-panel"><div class="apple-rings-stage"><div class="apple-rings-visual">'
     + '<svg class="blueprint-svg apple-rings-svg" viewBox="0 0 228 220" role="img" aria-label="运动学习自律三环 Claude 色系像素能量环，点击圆环切换焦点">'
     + '<defs>' + allDefs + '</defs>'
-    + '<path class="cross" d="M12 6V18M6 12H18M216 6V18M210 12H222M12 202V214M6 208H18M216 202V214M210 208H222" stroke="#8C857B"/>'
-    + '<line x1="16" y1="' + cy + '" x2="212" y2="' + cy + '" stroke="#E2DDD3" stroke-width=".75" stroke-dasharray="3 3"/>'
-    + '<line x1="' + cx + '" y1="12" x2="' + cx + '" y2="208" stroke="#E2DDD3" stroke-width=".75" stroke-dasharray="3 3"/>'
+    + '<path class="cross" d="M12 6V18M6 12H18M216 6V18M210 12H222M12 202V214M6 208H18M216 202V214M210 208H222" stroke="' + pal.inkDim + '"/>'
+    + '<line x1="16" y1="' + cy + '" x2="212" y2="' + cy + '" stroke="' + pal.gridLine + '" stroke-width=".75" stroke-dasharray="3 3"/>'
+    + '<line x1="' + cx + '" y1="12" x2="' + cx + '" y2="208" stroke="' + pal.gridLine + '" stroke-width=".75" stroke-dasharray="3 3"/>'
     + degreeTicks + svgRings
     + '<text x="' + cx + '" y="' + (cy + 3) + '" text-anchor="middle" class="apple-center-val" style="fill:' + activeCfg.c1 + '">' + activeCfg.pct + '%</text>'
-    + '<text x="' + cx + '" y="' + (cy + 16) + '" text-anchor="middle" class="apple-center-lbl" style="fill:#5E5951">' + activeCfg.short + '</text></svg></div>'
+    + '<text x="' + cx + '" y="' + (cy + 16) + '" text-anchor="middle" class="apple-center-lbl" style="fill:' + pal.inkMuted + '">' + activeCfg.short + '</text></svg></div>'
     + '<div class="apple-rings-deck"><div class="apple-deck-head"><span>[ PIXEL ENERGY RINGS · 点击切换 ]</span><small>时间标尺 ' + pacePct + '%</small></div>'
     + deckCards + '<div class="apple-deck-foot"><span>当前聚焦：<b data-ring-foot-label>' + activeCfg.label + '</b> · <span data-ring-foot-pace>' + esc(activeCfg.paceText) + '</span></span><button type="button" class="apple-cta-btn" data-ring-cta ' + ctaAttrs + '>' + activeCfg.ctaLabel + '</button></div>'
     + '</div></div></div>';
@@ -2063,6 +2248,8 @@ function calendarHeatmap(daysCount = 28, opts = null) {
 
 /* ---------- Interactive Home-Style 7-Day Dual / Single Bar Chart ---------- */
 function barChart(mode = 'dual') {
+  const pal = themePalette();
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
   const days = Array.from({ length: 7 }, (_, i) => {
     const dk = dateShift(i - 6);
     const runs = mine().filter(r => r.date === dk);
@@ -2083,21 +2270,21 @@ function barChart(mode = 'dual') {
     const hHr = v.hr ? Math.max(8, (v.hr / maxHr) * 86) : 3;
     let bars = '';
     if (showSport && showStudy) {
-      bars = '<rect x="' + (cx + 2) + '" y="' + (112 - hKm).toFixed(1) + '" width="15" rx="1.5" height="' + hKm.toFixed(1) + '" fill="' + (v.km ? '#e5492b' : '#d8d5ca') + '"/>'
+      bars = '<rect x="' + (cx + 2) + '" y="' + (112 - hKm).toFixed(1) + '" width="15" rx="1.5" height="' + hKm.toFixed(1) + '" fill="' + (v.km ? pal.sport : pal.pixelOff) + '"/>'
         + (v.km ? '<text x="' + (cx + 9.5) + '" y="' + (107 - hKm).toFixed(1) + '" text-anchor="middle" class="bar-val-s">' + v.km.toFixed(0) + 'k</text>' : '')
-        + '<rect x="' + (cx + 20) + '" y="' + (112 - hHr).toFixed(1) + '" width="15" rx="1.5" height="' + hHr.toFixed(1) + '" fill="' + (v.hr ? '#203f91' : '#d8d5ca') + '"/>'
+        + '<rect x="' + (cx + 20) + '" y="' + (112 - hHr).toFixed(1) + '" width="15" rx="1.5" height="' + hHr.toFixed(1) + '" fill="' + (v.hr ? pal.study : pal.pixelOff) + '"/>'
         + (v.hr ? '<text x="' + (cx + 27.5) + '" y="' + (107 - hHr).toFixed(1) + '" text-anchor="middle" class="bar-val-l">' + v.hr.toFixed(1) + 'h</text>' : '');
     } else if (showSport) {
-      bars = '<rect x="' + (cx + 4) + '" y="' + (112 - hKm).toFixed(1) + '" width="28" rx="2" height="' + hKm.toFixed(1) + '" fill="' + (i === 6 ? '#e5492b' : v.km ? '#262624' : '#d8d5ca') + '"/>'
+      bars = '<rect x="' + (cx + 4) + '" y="' + (112 - hKm).toFixed(1) + '" width="28" rx="2" height="' + hKm.toFixed(1) + '" fill="' + (i === 6 ? pal.sport : v.km ? (isCk ? pal.sportDeep : '#262624') : pal.pixelOff) + '"/>'
         + (v.km ? '<text x="' + (cx + 18) + '" y="' + (106 - hKm).toFixed(1) + '" text-anchor="middle" class="bar-val">' + v.km.toFixed(1) + 'k</text>' : '');
     } else {
-      bars = '<rect x="' + (cx + 4) + '" y="' + (112 - hHr).toFixed(1) + '" width="28" rx="2" height="' + hHr.toFixed(1) + '" fill="' + (i === 6 ? '#203f91' : v.hr ? '#262624' : '#d8d5ca') + '"/>'
+      bars = '<rect x="' + (cx + 4) + '" y="' + (112 - hHr).toFixed(1) + '" width="28" rx="2" height="' + hHr.toFixed(1) + '" fill="' + (i === 6 ? pal.study : v.hr ? (isCk ? pal.studyDeep : '#262624') : pal.pixelOff) + '"/>'
         + (v.hr ? '<text x="' + (cx + 18) + '" y="' + (106 - hHr).toFixed(1) + '" text-anchor="middle" class="bar-val">' + v.hr.toFixed(1) + 'h</text>' : '');
     }
     return '<g class="bp-hit bar-col ' + (isSel ? 'is-selected' : '') + '" data-action="select-bar" data-value="' + v.dk + '" role="button" tabindex="0" aria-label="' + v.dk + ' 运动 ' + v.km.toFixed(1) + 'km 学习 ' + v.hr.toFixed(1) + 'h">'
-      + '<rect x="' + (cx - 4) + '" y="12" width="46" height="136" fill="' + (isSel ? 'rgba(228,163,52,.16)' : 'transparent') + '" stroke="' + (isSel ? '#262624' : 'none') + '" stroke-width="1"/>'
+      + '<rect x="' + (cx - 4) + '" y="12" width="46" height="136" fill="' + (isSel ? (isCk ? pal.sportSoft : 'rgba(228,163,52,.16)') : 'transparent') + '" stroke="' + (isSel ? (isCk ? pal.gold : '#262624') : 'none') + '" stroke-width="1"/>'
       + bars
-      + '<text x="' + (cx + 18) + '" y="129" text-anchor="middle" style="' + (isSel ? 'fill:#1a1a18;font-weight:800' : '') + '">' + wLabel + '</text>'
+      + '<text x="' + (cx + 18) + '" y="129" text-anchor="middle" style="' + (isSel ? ('fill:' + pal.ink + ';font-weight:800') : '') + '">' + wLabel + '</text>'
       + '<text x="' + (cx + 18) + '" y="142" text-anchor="middle" class="bar-date">' + v.dk.slice(5) + '</text>'
       + '</g>';
   }).join('');
@@ -2118,7 +2305,7 @@ function barChart(mode = 'dual') {
     + (selDay.st[0] ? '<button class="inspect-pill is-study" data-action="open-record" data-value="study:' + selDay.st[0].id + '">看学习小票 ↗</button>' : '')
     + '</div></div>';
 
-  const legend = (showSport ? '<span><i style="background:#e5492b"></i>运动 KM</span>' : '') + (showStudy ? '<span><i style="background:#203f91"></i>学习 HOURS</span>' : '');
+  const legend = (showSport ? '<span><i style="background:' + pal.sport + '"></i>运动 KM</span>' : '') + (showStudy ? '<span><i style="background:' + pal.study + '"></i>学习 HOURS</span>' : '');
   return blueprintChartCard('7-DAY TELEMETRY · CLICK BAR', '点击柱列查看当日细节', svg + inspector, '', legend);
 }
 
@@ -2222,24 +2409,30 @@ function buildLinearTableMarkup(allPts, activePt, showPersonCol) {
 
 function buildChartCrosshairSvg(pt, xMin = 58, xMax = 486) {
   if (!pt) return '';
+  const pal = themePalette();
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
+  const boxFill = isCk ? pal.surface2 : '#1a1a18';
+  const boxText = isCk ? pal.ink : '#f2f1e8';
+  const yPillText = isCk ? pal.canvasBg : '#f2f1e8';
   const x = pt.px, y = pt.py, dateLbl = pt.r.date.slice(5), valLbl = pt.yExact || pt.heroVal;
   const calloutText = (allMembers().length > 1 ? (pt.person + ' · ') : '') + (pt.pointTag || pt.heroVal);
   const pillW = Math.min(182, Math.max(76, calloutText.length * 8.2 + 16));
   const bx = Math.max(xMin + 4, Math.min(xMax - 2 - pillW, x - pillW / 2));
   const by = y > 68 ? y - 30 : y + 12;
   const dxBox = Math.max(xMin, Math.min(xMax - 42, x - 21));
-  return '<line x1="' + x.toFixed(1) + '" y1="36" x2="' + x.toFixed(1) + '" y2="224" stroke="#1a1a18" stroke-width="1" stroke-dasharray="3 3" opacity=".48"/>'
+  return '<line x1="' + x.toFixed(1) + '" y1="36" x2="' + x.toFixed(1) + '" y2="224" stroke="' + pal.axisLine + '" stroke-width="1" stroke-dasharray="3 3" opacity=".48"/>'
     + '<line x1="' + xMin + '" y1="' + y.toFixed(1) + '" x2="' + x.toFixed(1) + '" y2="' + y.toFixed(1) + '" stroke="' + esc(pt.color) + '" stroke-width="1" stroke-dasharray="3 3" opacity=".68"/>'
-    + '<rect x="' + dxBox.toFixed(1) + '" y="224" width="42" height="14" fill="#1a1a18"/>'
-    + '<text x="' + (dxBox + 21).toFixed(1) + '" y="234" text-anchor="middle" style="font:700 8.5px var(--mono);fill:#e4a334">' + esc(dateLbl) + '</text>'
+    + '<rect x="' + dxBox.toFixed(1) + '" y="224" width="42" height="14" fill="' + boxFill + '"/>'
+    + '<text x="' + (dxBox + 21).toFixed(1) + '" y="234" text-anchor="middle" style="font:700 8.5px var(--mono);fill:' + pal.gold + '">' + esc(dateLbl) + '</text>'
     + '<rect x="2" y="' + (y - 8).toFixed(1) + '" width="48" height="16" fill="' + esc(pt.color) + '"/>'
-    + '<text x="26" y="' + (y + 3).toFixed(1) + '" text-anchor="middle" style="font:700 8.5px var(--mono);fill:#f2f1e8">' + esc(valLbl) + '</text>'
-    + '<rect x="' + bx.toFixed(1) + '" y="' + by.toFixed(1) + '" width="' + pillW.toFixed(1) + '" height="19" fill="#1a1a18" stroke="' + esc(pt.color) + '" stroke-width="1.2"/>'
-    + '<text x="' + (bx + pillW / 2).toFixed(1) + '" y="' + (by + 12.5).toFixed(1) + '" text-anchor="middle" style="font:700 9px var(--mono);fill:#f2f1e8">' + esc(calloutText) + '</text>';
+    + '<text x="26" y="' + (y + 3).toFixed(1) + '" text-anchor="middle" style="font:700 8.5px var(--mono);fill:' + yPillText + '">' + esc(valLbl) + '</text>'
+    + '<rect x="' + bx.toFixed(1) + '" y="' + by.toFixed(1) + '" width="' + pillW.toFixed(1) + '" height="19" fill="' + boxFill + '" stroke="' + esc(pt.color) + '" stroke-width="1.2"/>'
+    + '<text x="' + (bx + pillW / 2).toFixed(1) + '" y="' + (by + 12.5).toFixed(1) + '" text-anchor="middle" style="font:700 9px var(--mono);fill:' + boxText + '">' + esc(calloutText) + '</text>';
 }
 
 let currentChartNodesMap = {};
 function lineChart(type) {
+  const pal = themePalette();
   const members = allMembers();
   const solo = members.length === 1;
   const visibleMembers = chartPersonFilter !== 'all' && members.includes(chartPersonFilter) ? [chartPersonFilter] : members;
@@ -2315,7 +2508,7 @@ function lineChart(type) {
       sSum += r.km;
       const pct = Math.min(100, sSum / Math.max(1, state.goal) * 100);
       return {
-        x: mapX(r.date), y: 224 - (pct / maxPct) * 188, r, person: r.person, kind: 'sport', color: '#e5492b',
+        x: mapX(r.date), y: 224 - (pct / maxPct) * 188, r, person: r.person, kind: 'sport', color: pal.sport,
         nodeKey: 'ps-' + r.id + '-' + i, recordKey: 'sport:' + r.id,
         heroVal: r.km.toFixed(1), heroUnit: 'KM', cumLabel: '本月累计跑量', cumVal: sSum.toFixed(1) + ' km (' + Math.round(pct) + '%)',
         yExact: Math.round(pct) + '%', pointTag: Math.round(pct) + '% · ' + sSum.toFixed(1) + 'k',
@@ -2329,7 +2522,7 @@ function lineChart(type) {
       const rHrs = seconds / 3600, lSum = lSeconds / 3600;
       const pct = Math.min(100, lSum / Math.max(1, state.studyGoal) * 100);
       return {
-        x: mapX(r.date), y: 224 - (pct / maxPct) * 188, r, person: r.person, kind: 'study', color: '#203f91',
+        x: mapX(r.date), y: 224 - (pct / maxPct) * 188, r, person: r.person, kind: 'study', color: pal.study,
         nodeKey: 'pl-' + r.id + '-' + i, recordKey: 'study:' + r.id,
         heroVal: rHrs.toFixed(1), heroUnit: 'HOURS', cumLabel: '本月累计学习', cumVal: lSum.toFixed(1) + ' h (' + Math.round(pct) + '%)',
         yExact: Math.round(pct) + '%', pointTag: Math.round(pct) + '% · ' + lSum.toFixed(1) + 'h',
@@ -2339,12 +2532,12 @@ function lineChart(type) {
     const lastSPct = sPts.length ? sPts.at(-1).yExact : '0%';
     const lastLPct = lPts.length ? lPts.at(-1).yExact : '0%';
     seriesList = [
-      { name: '运动完成', endTag: '运动 ' + lastSPct, color: '#e5492b', points: sPts, areaGrad: true },
-      { name: '学习完成', endTag: '学习 ' + lastLPct, color: '#203f91', points: lPts, areaGrad: true }
+      { name: '运动完成', endTag: '运动 ' + lastSPct, color: pal.sport, points: sPts, areaGrad: true },
+      { name: '学习完成', endTag: '学习 ' + lastLPct, color: pal.study, points: lPts, areaGrad: true }
     ];
     yLabels = [100, 75, 50, 25, 0].map((v, i) => ({ y: 36 + i * 47, text: v + '%' }));
     yUnitTitle = 'Y: 月目标达成率 (%)';
-    targetRuleHtml = '<path d="M58 224L486 36" fill="none" stroke="#262624" stroke-width="1.1" stroke-dasharray="5 4" opacity=".42"/><text x="414" y="54" class="chart-target-txt">100% 28天标尺</text>';
+    targetRuleHtml = '<path d="M58 224L486 36" fill="none" stroke="' + pal.axisLine + '" stroke-width="1.1" stroke-dasharray="5 4" opacity=".42"/><text x="414" y="54" class="chart-target-txt">100% 28天标尺</text>';
     chartTitle = 'PERSONAL DUAL · 个人双轨达成线性表';
     const kpiSummary = [
       { label: '记录笔数', val: (sPts.length + lPts.length) + ' 笔' },
@@ -2391,7 +2584,7 @@ function lineChart(type) {
     yUnitTitle = isSingle ? 'Y: 单次跑量 (km)' : 'Y: 累计跑量 (km)';
     if (!isSingle && visibleMembers.length === 1 && state.goal <= niceMax) {
       const gy = (224 - (state.goal / niceMax) * 188).toFixed(1);
-      targetRuleHtml = '<line x1="58" y1="' + gy + '" x2="486" y2="' + gy + '" stroke="#262624" stroke-width="1.1" stroke-dasharray="5 4" opacity=".5"/><text x="482" y="' + (Number(gy) - 5) + '" text-anchor="end" class="chart-target-txt">月目标 ' + state.goal + ' km</text>';
+      targetRuleHtml = '<line x1="58" y1="' + gy + '" x2="486" y2="' + gy + '" stroke="' + pal.axisLine + '" stroke-width="1.1" stroke-dasharray="5 4" opacity=".5"/><text x="482" y="' + (Number(gy) - 5) + '" text-anchor="end" class="chart-target-txt">月目标 ' + state.goal + ' km</text>';
     }
     chartTitle = isSingle ? (solo ? 'SPORT SINGLE · 单次运动明细线' : 'SPORT SINGLE · 多人单次距离对比') : (solo ? 'SPORT CURVE · 运动累计线性表' : 'SPORT PK CURVE · 多人月度里程竞速');
     const maxRun = Math.max(0, ...allMonthly.map(r => r.km));
@@ -2556,6 +2749,8 @@ function lineChart(type) {
 }
 
 function finishChartRender(seriesList, yLabels, yUnitTitle, ticks, targetRuleHtml, chartTitle, chartHint, controlsHtml = '', showAllPointValues = false, kpiItems = []) {
+  const pal = themePalette();
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
   const allPts = seriesList.flatMap(s => s.points);
   currentChartNodesMap = {};
 
@@ -2632,7 +2827,7 @@ function finishChartRender(seriesList, yLabels, yUnitTitle, ticks, targetRuleHtm
       return '<g class="bp-hit chart-node-hit ' + (isSel ? 'is-selected' : '') + '" data-chart-node="' + esc(p.nodeKey) + '" tabindex="0" role="button" aria-label="' + esc(p.person) + ' ' + p.r.date + ' ' + esc(p.yExact) + '">'
         + '<circle cx="' + p.px.toFixed(1) + '" cy="' + p.py.toFixed(1) + '" r="11" fill="transparent"/>'
         + (isSel ? '<circle class="node-halo" cx="' + p.px.toFixed(1) + '" cy="' + p.py.toFixed(1) + '" r="9" fill="' + s.color + '" fill-opacity=".16" stroke="' + s.color + '" stroke-width="1.5"/>' : '')
-        + '<circle class="node-sq" cx="' + p.px.toFixed(1) + '" cy="' + p.py.toFixed(1) + '" r="' + rad + '" fill="' + s.color + '" stroke="#ffffff" stroke-width="2"/>'
+        + '<circle class="node-sq" cx="' + p.px.toFixed(1) + '" cy="' + p.py.toFixed(1) + '" r="' + rad + '" fill="' + s.color + '" stroke="' + pal.surface + '" stroke-width="2"/>'
         + valTag
         + '</g>';
     }).join('');
@@ -2643,18 +2838,18 @@ function finishChartRender(seriesList, yLabels, yUnitTitle, ticks, targetRuleHtm
     const endBadge = '<g class="chart-end-tag" data-action="chart-person" data-value="' + esc(s.name === chartPersonFilter ? 'all' : s.name) + '" style="cursor:pointer">'
       + '<path d="M' + last.px.toFixed(1) + ',' + last.py.toFixed(1) + ' C492,' + last.py.toFixed(1) + ' 494,' + ly.toFixed(1) + ' 502,' + ly.toFixed(1) + '" fill="none" stroke="' + s.color + '" stroke-width="1.2" stroke-dasharray="2.5 2" opacity=".75"/>'
       + '<rect x="502" y="' + (ly - 9.5).toFixed(1) + '" width="112" height="19" rx="6" fill="' + s.color + '"/>'
-      + '<text x="510" y="' + (ly + 3.5).toFixed(1) + '" style="font:700 9.5px var(--body);fill:#ffffff">' + esc(tagTxt) + '</text>'
+      + '<text x="510" y="' + (ly + 3.5).toFixed(1) + '" style="font:700 9.5px var(--body);fill:' + (isCk ? pal.canvasBg : '#ffffff') + '">' + esc(tagTxt) + '</text>'
       + '</g>';
 
     return areaDef + pathEl + endBadge + dotsEl;
   }).join('');
 
   const svg = '<svg class="line-chart comp-line-svg" viewBox="0 0 620 264" role="img" aria-label="' + esc(chartTitle) + '">'
-    + '<text x="6" y="18" style="font:700 9.5px var(--mono);fill:#262624">' + esc(yUnitTitle) + '</text>'
+    + '<text x="6" y="18" style="font:700 9.5px var(--mono);fill:' + pal.ink + '">' + esc(yUnitTitle) + '</text>'
     + yLabels.map(yl => '<path class="grid" d="M58 ' + yl.y.toFixed(1) + 'H486"/><text x="52" y="' + (yl.y + 3).toFixed(1) + '" text-anchor="end">' + esc(yl.text) + '</text>').join('')
     + ticks.map(tk => '<path class="grid vgrid" d="M' + tk.x.toFixed(1) + ' 36V224"/><text class="x-tick-lbl" x="' + tk.x.toFixed(1) + '" y="249" text-anchor="middle">' + esc(tk.label) + '</text>').join('')
-    + '<path d="M58 36V224H486" fill="none" stroke="#262624" stroke-width="1.2" opacity=".55"/>'
-    + '<text x="486" y="261" text-anchor="end" style="font:700 8.5px var(--mono);fill:#6e6d65">28-DAY AXIS (MM-DD) →</text>'
+    + '<path d="M58 36V224H486" fill="none" stroke="' + pal.axisLine + '" stroke-width="1.2" opacity=".55"/>'
+    + '<text x="486" y="261" text-anchor="end" style="font:700 8.5px var(--mono);fill:' + pal.inkDim + '">28-DAY AXIS (MM-DD) →</text>'
     + targetRuleHtml
     + linesSvg
     + '<g id="chart-crosshair-layer">' + buildChartCrosshairSvg(activePt) + '</g>'
@@ -2713,8 +2908,8 @@ function buildMiniMonthMarkup(ym, anchorDk, weekDaysSet, byDate) {
     const hasSt = dayItems.some(x => x._kind === 'study');
     const dots = (hasSp || hasSt)
       ? '<span class="rd-mini-dots">'
-        + (hasSp ? '<i style="background:#e5492b"></i>' : '')
-        + (hasSt ? '<i style="background:#203f91"></i>' : '')
+        + (hasSp ? '<i style="background:' + themePalette().sport + '"></i>' : '')
+        + (hasSt ? '<i style="background:' + themePalette().study + '"></i>' : '')
         + '</span>'
       : '';
     cells += '<button type="button" class="rd-mini-day'
@@ -2781,7 +2976,7 @@ function calendarPage() {
       key: 'person:' + m,
       label: m + (m === state.name ? ' (我)' : ''),
       sub: '成员筛选 · 拖到时间槽代记',
-      color: MEMBER_PALETTE[idx % MEMBER_PALETTE.length],
+      color: activeMemberPalette()[idx % activeMemberPalette().length],
       badge: m.slice(0, 1),
       mode: 'sport',
       targetId: '',
@@ -2949,7 +3144,7 @@ function calendarPage() {
     return '<button type="button" class="rd-wday-btn' + (isT ? ' is-today' : '') + (isSel ? ' is-selected' : '') + '" data-action="cal-pick-date" data-value="' + dk + '">'
       + '<small>' + '日一二三四五六'[dt.getDay()] + '</small>'
       + '<span class="rd-wday-num">' + dt.getDate() + '</span>'
-      + '<span class="rd-wday-dots">' + (hasSp ? '<i style="background:#e5492b"></i>' : '') + (hasSt ? '<i style="background:#203f91"></i>' : '') + '</span>'
+      + '<span class="rd-wday-dots">' + (hasSp ? '<i style="background:' + themePalette().sport + '"></i>' : '') + (hasSt ? '<i style="background:' + themePalette().study + '"></i>' : '') + '</span>'
       + '</button>';
   }).join('');
 
@@ -3038,6 +3233,7 @@ function calendarPage() {
 
 /* ---------- View 2: Statistics Dashboard (Usage + Full TomatoToDo + Running-App 12-Month Dot Matrix & Crisp Metric Bars + Smooth Splines) ---------- */
 function renderSlimBarChartSvg(chartId, buckets, color, unitLabel, formatVal) {
+  const pal = themePalette();
   const W = 440, H = 158, padL = 10, padR = 52, padT = 16, padB = 26;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const safeBuckets = Array.isArray(buckets) ? buckets : [];
@@ -3076,11 +3272,11 @@ function renderSlimBarChartSvg(chartId, buckets, color, unitLabel, formatVal) {
       + ' data-action="stats-pick-bar" data-chart-id="' + esc(chartId) + '" data-value="' + esc(barKey) + '"'
       + ' data-focus-key="bar:' + esc(barKey) + '" tabindex="' + (isSel || (!matchedBucket && i === 0) ? '0' : '-1') + '" role="button" aria-pressed="' + isSel + '" aria-label="' + esc(ariaTxt) + '">'
       + '<rect class="rd-bar-hit" x="' + hitX + '" y="' + padT + '" width="' + hitW + '" height="' + (plotH + 4) + '" fill="transparent"><title>' + esc(b.tip || ariaTxt) + '</title></rect>'
-      + '<rect class="rd-bar-focus-ring" x="' + ringX + '" y="' + ringY + '" width="' + (bw + 5).toFixed(1) + '" height="' + ringH + '" rx="4" fill="none" stroke="#1a1a18" stroke-width="1.8" stroke-dasharray="2.5 2"/>'
+      + '<rect class="rd-bar-focus-ring" x="' + ringX + '" y="' + ringY + '" width="' + (bw + 5).toFixed(1) + '" height="' + ringH + '" rx="4" fill="none" stroke="' + pal.ink + '" stroke-width="1.8" stroke-dasharray="2.5 2"/>'
       + (isSel ? '<rect class="rd-bar-sel-bg" x="' + (padL + i * colW + 1).toFixed(1) + '" y="' + padT + '" width="' + Math.max(6, colW - 2).toFixed(1) + '" height="' + plotH + '" rx="4" fill="' + color + '" fill-opacity=".10"/>' : '')
       + (h > 0
         ? '<rect class="rd-bar-rect" x="' + (cx - bw / 2).toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h.toFixed(1) + '" rx="3" fill="' + color + '" opacity="' + (matchedBucket && !isSel ? '0.45' : '1') + '"/>'
-        : '<rect class="rd-bar-zero" x="' + (cx - bw / 2).toFixed(1) + '" y="' + (padT + plotH - 3) + '" width="' + bw.toFixed(1) + '" height="3" rx="1.5" fill="' + (isSel ? color : 'rgba(38,38,36,.16)') + '"/>')
+        : '<rect class="rd-bar-zero" x="' + (cx - bw / 2).toFixed(1) + '" y="' + (padT + plotH - 3) + '" width="' + bw.toFixed(1) + '" height="3" rx="1.5" fill="' + (isSel ? color : pal.pixelOff) + '"/>')
       + (showLbl ? '<text class="rd-axis-txt' + (isSel ? ' is-sel-lbl' : '') + '" x="' + cx.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + esc(b.label) + '</text>' : '')
       + '</g>';
   }).join('');
@@ -3121,6 +3317,7 @@ function renderSlimBarChartSvg(chartId, buckets, color, unitLabel, formatVal) {
 }
 
 function renderSmoothSplineCardSvg(points, color, gradId, formatY) {
+  const pal = themePalette();
   const W = 440, H = 164, padL = 38, padR = 14, padT = 16, padB = 26;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const safePoints = Array.isArray(points) ? points : [];
@@ -3170,9 +3367,9 @@ function renderSmoothSplineCardSvg(points, color, gradId, formatY) {
     const showDot = p.val > 0 || isSel || n <= 14;
     return '<g class="rd-spline-node' + (isSel ? ' is-selected' : '') + '" data-action="stats-pick-node" data-value="' + esc(p.key) + '" data-focus-key="spline:' + esc(p.key) + '" tabindex="' + (isSel || (!coords.some(q => q.key === statsSelectedNode) && i === 0) ? '0' : '-1') + '" role="button" aria-pressed="' + isSel + '" aria-label="' + esc(p.tip) + '">'
       + '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="10" fill="transparent"><title>' + esc(p.tip) + '</title></circle>'
-      + '<circle class="rd-spline-focus-ring" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="9.5" fill="none" stroke="#1a1a18" stroke-width="2" stroke-dasharray="2 2"/>'
+      + '<circle class="rd-spline-focus-ring" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="9.5" fill="none" stroke="' + pal.ink + '" stroke-width="2" stroke-dasharray="2 2"/>'
       + (isSel ? '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="8" fill="' + color + '" fill-opacity=".18" stroke="' + color + '" stroke-width="1.4"/>' : '')
-      + (showDot ? '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (isSel || n === 1 ? 4.6 : 3.2) + '" fill="' + color + '" stroke="#ffffff" stroke-width="1.8"/>' : '')
+      + (showDot ? '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (isSel || n === 1 ? 4.6 : 3.2) + '" fill="' + color + '" stroke="' + pal.surface + '" stroke-width="1.8"/>' : '')
       + (showLbl ? '<text class="rd-axis-txt" x="' + p.x.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + esc(p.label) + '</text>' : '')
       + '</g>';
   }).join('');
@@ -3190,15 +3387,17 @@ function renderYearDotMatrixCard(yearNum, mySport, myStudy) {
   const dayMap = new Map();
   mySport.forEach(r => {
     if (String(r.date).startsWith(yearNum + '-')) {
-      const cur = dayMap.get(r.date) || { sp: false, st: false };
+      const cur = dayMap.get(r.date) || { sp: false, st: false, km: 0, min: 0 };
       cur.sp = true;
+      cur.km += Number(r.km) || 0;
       dayMap.set(r.date, cur);
     }
   });
   myStudy.forEach(r => {
     if (String(r.date).startsWith(yearNum + '-')) {
-      const cur = dayMap.get(r.date) || { sp: false, st: false };
+      const cur = dayMap.get(r.date) || { sp: false, st: false, km: 0, min: 0 };
       cur.st = true;
+      cur.min += studyMinutesOf(r);
       dayMap.set(r.date, cur);
     }
   });
@@ -3234,12 +3433,14 @@ function renderYearDotMatrixCard(yearNum, mySport, myStudy) {
       if (!cls && dk > bjToday) cls = 'is-future';
       if (dk === bjToday) cls = (cls ? cls + ' ' : '') + 'is-today';
       const tipState = cls.includes('is-both') ? '双轨完成' : cls.includes('is-sport') ? '已完成运动' : cls.includes('is-study') ? '已完成学习' : cls.includes('is-future') ? '未来日期' : '未打卡';
-      cells += '<span class="rd-dot-cell ' + cls + '" title="' + dk + ' · ' + tipState + '"></span>';
+      const hbDay = habitRateForDate(dk);
+      cells += '<span class="rd-dot-cell ' + cls + '" data-date="' + dk + '" data-km="' + (st ? st.km.toFixed(1) : '0') + '" data-min="' + (st ? Math.round(st.min) : 0) + '" data-hb="' + hbDay.done + '/' + hbDay.total + '" data-state="' + tipState + '" title="' + dk + ' · ' + tipState + '"></span>';
     }
     return '<div class="rd-dot-month"><span class="rd-dot-month-lbl">' + (mIdx + 1) + '月</span><div class="rd-dot-month-cells">' + cells + '</div></div>';
   }).join('');
 
-  return '<article class="rd-card rd-stat-card is-wide rd-dot-year-card">'
+  const pal = themePalette();
+  return '<article class="rd-card rd-stat-card is-wide rd-dot-year-card" style="--ck-pixel-off:' + pal.pixelOff + ';--ck-pixel-on:' + pal.pixelOn + ';--ck-pixel-accent:' + pal.pixelAccent + '">'
     + '<div class="rd-stat-card-head">'
     + '<div class="rd-stat-card-title"><h3>' + yearNum + ' 年度打卡圆点矩阵</h3><small>12 个月总览 · 大圆点高对比展示</small></div>'
     + '<div class="rd-stat-arrows">'
@@ -3680,7 +3881,7 @@ function progress() {
       cards.push('<article class="rd-card rd-stat-card">'
         + '<div class="rd-stat-card-head"><div class="rd-stat-card-title"><h3>跑步里程 · Distance</h3><small>' + periodLabel + '</small></div></div>'
         + '<div class="rd-mbar-headline">' + total(pSport).toFixed(2) + '<small>km</small></div>'
-        + renderSlimBarChartSvg('dist', distBuckets, '#e5492b', ' km', v => v.toFixed(1))
+        + renderSlimBarChartSvg('dist', distBuckets, themePalette().sport, ' km', v => v.toFixed(1))
         + '</article>');
     }
     const durBuckets = periodBuckets.map(b => {
@@ -3693,7 +3894,7 @@ function progress() {
     cards.push('<article class="rd-card rd-stat-card">'
       + '<div class="rd-stat-card-head"><div class="rd-stat-card-title"><h3>总投入时长 · Duration</h3><small>' + periodLabel + '</small></div></div>'
       + '<div class="rd-mbar-headline">' + formatDurHm(totalDurMin) + '</div>'
-      + renderSlimBarChartSvg('dur', durBuckets, '#128641', ' 分钟', v => Math.round(v) + 'm')
+      + renderSlimBarChartSvg('dur', durBuckets, (window.sigmaTheme && window.sigmaTheme.isCockpit() ? themePalette().sport : '#128641'), ' 分钟', v => Math.round(v) + 'm')
       + '</article>');
 
     const sessBuckets = periodBuckets.map(b => {
@@ -3706,7 +3907,7 @@ function progress() {
     cards.push('<article class="rd-card rd-stat-card">'
       + '<div class="rd-stat-card-head"><div class="rd-stat-card-title"><h3>打卡频次 · Sessions</h3><small>' + periodLabel + '</small></div></div>'
       + '<div class="rd-mbar-headline">' + totalSess + '<small>次</small></div>'
-      + renderSlimBarChartSvg('sess', sessBuckets, '#203f91', ' 次', v => String(Math.round(v)))
+      + renderSlimBarChartSvg('sess', sessBuckets, themePalette().study, ' 次', v => String(Math.round(v)))
       + '</article>');
 
     if (statsTab !== 'study') {
@@ -3720,7 +3921,7 @@ function progress() {
       cards.push('<article class="rd-card rd-stat-card">'
         + '<div class="rd-stat-card-head"><div class="rd-stat-card-title"><h3>平均配速 · Average Pace</h3><small>' + periodLabel + '</small></div></div>'
         + '<div class="rd-mbar-headline">' + (pSport.length ? avgPace(pSport) : '--') + '<small>/km</small></div>'
-        + renderSlimBarChartSvg('pace', paceBuckets, '#65a30d', ' min/km', v => v ? (Math.floor(v) + "'" + pad(Math.round((v % 1) * 60)) + '"') : '0')
+        + renderSlimBarChartSvg('pace', paceBuckets, (window.sigmaTheme && window.sigmaTheme.isCockpit() ? themePalette().gold : '#65a30d'), ' min/km', v => v ? (Math.floor(v) + "'" + pad(Math.round((v % 1) * 60)) + '"') : '0')
         + '</article>');
     } else {
       const focusBuckets = periodBuckets.map(b => {
@@ -3732,7 +3933,7 @@ function progress() {
       cards.push('<article class="rd-card rd-stat-card">'
         + '<div class="rd-stat-card-head"><div class="rd-stat-card-title"><h3>平均专注度 · Focus</h3><small>' + periodLabel + '</small></div></div>'
         + '<div class="rd-mbar-headline">' + avgF + '<small>/ 5.0</small></div>'
-        + renderSlimBarChartSvg('focus', focusBuckets, '#e5492b', ' 分', v => v.toFixed(1))
+        + renderSlimBarChartSvg('focus', focusBuckets, themePalette().sport, ' 分', v => v.toFixed(1))
         + '</article>');
     }
     return '<div class="rd-metric-bars-grid is-wide">' + cards.join('') + '</div>';
@@ -3750,7 +3951,8 @@ function progress() {
       return { key: 'mo:' + dk, label: (i + 1) + '日', val, tip };
     });
     const activePt = pts.find(p => p.key === statsSelectedNode) || pts.filter(p => p.val > 0).at(-1) || pts.at(-1);
-    const col = statsTab === 'study' ? '#203f91' : '#e5492b';
+    const p = themePalette();
+    const col = statsTab === 'study' ? p.study : p.sport;
     const unitFn = v => statsTab === 'sport' ? (v.toFixed(1) + 'k') : statsTab === 'study' ? (Math.round(v) + 'm') : String(Math.round(v));
     return '<article class="rd-card rd-stat-card">'
       + '<div class="rd-stat-card-head">'
@@ -3791,7 +3993,7 @@ function progress() {
     return '<article class="rd-card rd-stat-card">'
       + '<div class="rd-stat-card-head"><div class="rd-stat-card-title"><h3>本月时段分布</h3><small>' + yr + '年' + mo + '月</small></div>'
       + '<small style="color:var(--muted);font-size:11.5px">' + (peak && peak.val > 0 ? ('高峰 ' + peak.fullLabel) : '暂无时段数据') + '</small></div>'
-      + renderSlimBarChartSvg('hourly', hourBuckets, '#203f91', ' 分钟', v => Math.round(v) + 'm')
+      + renderSlimBarChartSvg('hourly', hourBuckets, themePalette().study, ' 分钟', v => Math.round(v) + 'm')
       + '</article>';
   })() : '';
 
@@ -3801,14 +4003,14 @@ function progress() {
     if (statsTab === 'study') {
       activeStudyTargets().forEach(t => {
         const mins = pStudy.filter(r => r.targetId === t.id).reduce((s, r) => s + studyMinutesOf(r), 0);
-        rows.push({ name: t.title, val: mins, display: formatDurHm(mins), color: t.color || '#203f91' });
+        rows.push({ name: t.title, val: mins, display: formatDurHm(mins), color: t.color || themePalette().study });
       });
     } else {
       const board = teamLeaderboard(statsPeriod === 'week' ? '本周' : statsPeriod === 'all' ? '总榜' : '本月', statsTab === 'sport' ? '按公里' : '综合积分');
       board.forEach((b, i) => {
         const val = statsTab === 'sport' ? b.km : b.score;
         const disp = statsTab === 'sport' ? (b.km.toFixed(1) + ' km') : (b.score + ' 分 · ' + b.km.toFixed(1) + 'k/' + (Number(b.hrs) || 0).toFixed(1) + 'h');
-        rows.push({ name: b.name, val, display: disp, color: MEMBER_PALETTE[i % MEMBER_PALETTE.length] });
+        rows.push({ name: b.name, val, display: disp, color: activeMemberPalette()[i % activeMemberPalette().length] });
       });
     }
     rows.sort((a, b) => b.val - a.val);
@@ -3854,7 +4056,7 @@ function progress() {
           + '<span class="rd-habit-right-ctl"><span class="rd-hbar-val">' + cnt + ' 天 (' + pct + '%)</span>'
           + '<button type="button" class="rd-mini-act" data-action="edit-habit" data-value="' + esc(h.id) + '" aria-label="编辑习惯 ' + esc(h.title) + '">✎</button></span>'
           + '</div>'
-          + '<div class="rd-hbar-track" style="min-height:14px"><div class="rd-hbar-fill" style="height:10px;width:' + Math.max(cnt ? 6 : 2, pct) + '%;background:' + MEMBER_PALETTE[i % MEMBER_PALETTE.length] + '"></div></div>'
+          + '<div class="rd-hbar-track" style="min-height:14px"><div class="rd-hbar-fill" style="height:10px;width:' + Math.max(cnt ? 6 : 2, pct) + '%;background:' + activeMemberPalette()[i % activeMemberPalette().length] + '"></div></div>'
           + '</div>';
       }).join('');
 const toggleDkLabel = toggleDk === bjTomorrow ? '明天 ' + toggleDk : toggleDk === bjToday ? '今天 ' + toggleDk : toggleDk === bjYesterday ? '昨天 ' + toggleDk : toggleDk;
@@ -3876,7 +4078,7 @@ const toggleDkLabel = toggleDk === bjTomorrow ? '明天 ' + toggleDk : toggleDk 
         const pct = src.length ? Math.round((cnt / src.length) * 100) : 0;
         return '<div class="rd-hbar-row">'
           + '<div class="rd-hbar-top"><span class="rd-hbar-name">' + lv[0] + ' ' + lv[1] + '</span><span class="rd-hbar-val">' + cnt + ' 次 (' + pct + '%)</span></div>'
-          + '<div class="rd-hbar-track" style="min-height:14px"><div class="rd-hbar-fill" style="height:10px;width:' + Math.max(cnt ? 8 : 2, pct) + '%;background:' + (statsTab === 'study' ? '#203f91' : '#e5492b') + '"></div></div>'
+          + '<div class="rd-hbar-track" style="min-height:14px"><div class="rd-hbar-fill" style="height:10px;width:' + Math.max(cnt ? 8 : 2, pct) + '%;background:' + (statsTab === 'study' ? themePalette().study : themePalette().sport) + '"></div></div>'
           + '</div>';
       }).join('');
       out += '<article class="rd-card rd-stat-card">'
@@ -3899,7 +4101,7 @@ const toggleDkLabel = toggleDk === bjTomorrow ? '明天 ' + toggleDk : toggleDk 
     const activePt = pts.find(p => p.key === statsSelectedNode) || pts.filter(p => p.val > 0).at(-1) || pts[mo - 1];
     return '<article class="rd-card rd-stat-card is-wide">'
       + '<div class="rd-stat-card-head"><div class="rd-stat-card-title"><h3>年度丝滑趋势曲线</h3><small>' + yr + ' 年 1–12 月</small></div></div>'
-      + renderSmoothSplineCardSvg(pts, '#0ea5a4', 'rd-yr-grad', v => statsTab === 'sport' ? (v.toFixed(0) + 'k') : statsTab === 'study' ? (v.toFixed(0) + 'h') : String(Math.round(v)))
+      + renderSmoothSplineCardSvg(pts, (window.sigmaTheme && window.sigmaTheme.isCockpit() ? themePalette().study : '#0ea5a4'), 'rd-yr-grad', v => statsTab === 'sport' ? (v.toFixed(0) + 'k') : statsTab === 'study' ? (v.toFixed(0) + 'h') : String(Math.round(v)))
       + '<div class="rd-spline-readout" role="status" aria-live="polite">'
       + '<div class="rd-chart-step-nav" role="group" aria-label="切换年度月份节点">'
       + '<button type="button" class="rd-chart-step-btn" data-action="stats-step-spline" data-curve-type="year" data-dir="-1" aria-label="前一月">‹</button>'
@@ -4263,7 +4465,7 @@ function ranking() {
       return '<div class="rank-person ' + (i === 0 && val ? 'is-first' : '') + '">'
         + '<span class="place" style="' + (i > 0 ? 'border-color:' + clr + ';color:' + clr : '') + '">' + (val ? (i === 0 ? icon('crown', 'place-ico') : pad(i + 1)) : '—') + '</span>'
         + '<div class="rank-main"><div class="person-head"><strong>' + esc(r.name) + (r.name === state.name ? ' · 我' : '') + '</strong><span class="badge-tag">' + level(r.name) + '</span></div>'
-        + PixelProgressBar.renderHtml({ progress: barPct, height: 12, width: '100%', bare: true, color: (i === 0 && val) ? '#e5492b' : clr, className: 'rank-ppb', ariaLabel: r.name + ' 排行进度' })
+        + PixelProgressBar.renderHtml({ progress: barPct, height: 12, width: '100%', bare: true, color: (i === 0 && val) ? themePalette().sport : clr, className: 'rank-ppb', ariaLabel: r.name + ' 排行进度' })
         + '<p>运动 ' + r.km.toFixed(1) + ' km · 学习 ' + r.hrs.toFixed(1) + ' h · 综合 ' + r.score + ' 积分 · 出勤 ' + r.days + ' 天 · 近7天自律 ' + r.hbRate + '%</p></div>'
         + '<div class="rank-result">' + result + '<small>' + unit + '</small></div></div>';
     }).join('')
@@ -4370,6 +4572,7 @@ function achievements() {
 
 /* ---------- View 7: Records & Interactive Blueprint Charts ---------- */
 function departureChart(kindFilter = 'all', customList = null) {
+  const pal = themePalette();
   const list = Array.isArray(customList) ? customList : allUnifiedRecords(kindFilter);
   const hrs = list.map(r => Number(r.time.slice(0, 2)) + Number(r.time.slice(3)) / 60);
   const avgH = hrs.length ? hrs.reduce((s, h) => s + h, 0) / hrs.length : 7.5;
@@ -4379,28 +4582,32 @@ function departureChart(kindFilter = 'all', customList = null) {
   const eveX1 = (24 + (19 / 24) * 372).toFixed(1), eveW = ((3.5 / 24) * 372).toFixed(1);
 
   const svg = '<svg class="line-chart" viewBox="0 0 420 84" role="img" aria-label="运动与学习时段分布图，点击圆点查看记录">'
-    + '<rect x="' + morningX1 + '" y="16" width="' + morningW + '" height="34" rx="3" fill="rgba(229,73,43,.12)" stroke="#e5492b" stroke-dasharray="3 2" stroke-width=".8"/>'
-    + '<text x="' + (Number(morningX1) + 2) + '" y="11" style="fill:#e5492b;font-weight:700">晨跑窗 05–08</text>'
-    + '<rect x="' + studyX1 + '" y="16" width="' + studyW + '" height="34" rx="3" fill="rgba(32,63,145,.11)" stroke="#203f91" stroke-dasharray="3 2" stroke-width=".8"/>'
-    + '<text x="' + (Number(studyX1) + 2) + '" y="11" style="fill:#203f91;font-weight:700">早学窗 08:30–12</text>'
-    + '<rect x="' + eveX1 + '" y="16" width="' + eveW + '" height="34" rx="3" fill="rgba(32,63,145,.11)" stroke="#203f91" stroke-dasharray="3 2" stroke-width=".8"/>'
-    + '<text x="' + (Number(eveX1) + 2) + '" y="11" style="fill:#203f91;font-weight:700">夜读窗 19–22:30</text>'
-    + '<path d="M24 33H396" stroke="#d3d1c7" stroke-width="8" stroke-linecap="round"/>'
+    + '<rect x="' + morningX1 + '" y="16" width="' + morningW + '" height="34" rx="3" fill="' + pal.sportSoft + '" stroke="' + pal.sport + '" stroke-dasharray="3 2" stroke-width=".8"/>'
+    + '<text x="' + (Number(morningX1) + 2) + '" y="11" style="fill:' + pal.sport + ';font-weight:700">晨跑窗 05–08</text>'
+    + '<rect x="' + studyX1 + '" y="16" width="' + studyW + '" height="34" rx="3" fill="' + pal.studySoft + '" stroke="' + pal.study + '" stroke-dasharray="3 2" stroke-width=".8"/>'
+    + '<text x="' + (Number(studyX1) + 2) + '" y="11" style="fill:' + pal.study + ';font-weight:700">早学窗 08:30–12</text>'
+    + '<rect x="' + eveX1 + '" y="16" width="' + eveW + '" height="34" rx="3" fill="' + pal.studySoft + '" stroke="' + pal.study + '" stroke-dasharray="3 2" stroke-width=".8"/>'
+    + '<text x="' + (Number(eveX1) + 2) + '" y="11" style="fill:' + pal.study + ';font-weight:700">夜读窗 19–22:30</text>'
+    + '<path d="M24 33H396" stroke="' + pal.trackStroke + '" stroke-width="8" stroke-linecap="round"/>'
     + Array.from({ length: 9 }, (_, i) => '<text x="' + (24 + i * 46.5) + '" y="70" text-anchor="middle">' + pad(i * 3) + ':00</text>').join('')
     + list.map((r, idx) => {
       const cx = 24 + ((Number(r.time.slice(0, 2)) + Number(r.time.slice(3)) / 60) / 24) * 372;
       const isSport = r._kind === 'sport';
       const note = (isSport ? '🏃 ' : '📚 ') + r.person + ' · ' + r.date + ' ' + r.time + ' · ' + (isSport ? r.km.toFixed(1) + ' km' : r.hours.toFixed(1) + ' h ' + r.subject);
-      return '<g class="bp-hit" data-point="t' + idx + '" data-record="' + r._key + '" data-note="' + esc(note) + '" tabindex="0" role="button"><circle cx="' + cx.toFixed(1) + '" cy="' + (isSport ? 29 : 37) + '" r="9" fill="transparent"/><circle cx="' + cx.toFixed(1) + '" cy="' + (isSport ? 29 : 37) + '" r="5" fill="' + memberColor(r.person) + '" stroke="#f2f1e8" stroke-width="1.6"/></g>';
+      return '<g class="bp-hit" data-point="t' + idx + '" data-record="' + r._key + '" data-note="' + esc(note) + '" tabindex="0" role="button"><circle cx="' + cx.toFixed(1) + '" cy="' + (isSport ? 29 : 37) + '" r="9" fill="transparent"/><circle cx="' + cx.toFixed(1) + '" cy="' + (isSport ? 29 : 37) + '" r="5" fill="' + memberColor(r.person) + '" stroke="' + pal.canvasBg + '" stroke-width="1.6"/></g>';
     }).join('')
     + '</svg>';
 
-  return blueprintChartCard('TIME WINDOW · CLICK NODE', '平均启动 ' + avgStr, svg, selectedChartNote || '点击轨道圆点查看对应成员的时间窗并同步右侧小票', '<span><i style="background:#e5492b"></i>运动出发</span><span><i style="background:#203f91"></i>学习专注</span>');
+  return blueprintChartCard('TIME WINDOW · CLICK NODE', '平均启动 ' + avgStr, svg, selectedChartNote || '点击轨道圆点查看对应成员的时间窗并同步右侧小票', '<span><i style="background:' + pal.sport + '"></i>运动出发</span><span><i style="background:' + pal.study + '"></i>学习专注</span>');
 }
 
 function interactiveBucketsChart(mode, list) {
+  const pal = themePalette();
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
   let rows = [];
-  const feelPalette = ['#262624', '#203f91', '#d97757', '#e4a334', '#e5492b'];
+  const feelPalette = isCk
+    ? [pal.inkDim, pal.study, pal.gold, pal.sportDeep, pal.sport]
+    : ['#262624', '#203f91', '#d97757', '#e4a334', '#e5492b'];
   if (mode === 'feeling') {
     if (recordKindFilter === 'study') {
       rows = studyFocusLevels.map((f, i) => ({ label: f[0] + ' ' + f[1], items: list.filter(r => r.focus === i), color: feelPalette[i % feelPalette.length] }));
@@ -4416,24 +4623,24 @@ function interactiveBucketsChart(mode, list) {
   } else {
     if (recordKindFilter === 'study') {
       rows = [
-        { label: '< 90 分钟', items: list.filter(r => studyMinutesOf(r) < 90), color: '#203f91' },
-        { label: '90–150 分钟', items: list.filter(r => studyMinutesOf(r) >= 90 && studyMinutesOf(r) < 150), color: '#e5492b' },
-        { label: '150–240 分钟', items: list.filter(r => studyMinutesOf(r) >= 150 && studyMinutesOf(r) < 240), color: '#e4a334' },
-        { label: '240+ 深度攻坚', items: list.filter(r => studyMinutesOf(r) >= 240), color: '#262624' }
+        { label: '< 90 分钟', items: list.filter(r => studyMinutesOf(r) < 90), color: pal.study },
+        { label: '90–150 分钟', items: list.filter(r => studyMinutesOf(r) >= 90 && studyMinutesOf(r) < 150), color: pal.sport },
+        { label: '150–240 分钟', items: list.filter(r => studyMinutesOf(r) >= 150 && studyMinutesOf(r) < 240), color: pal.gold },
+        { label: '240+ 深度攻坚', items: list.filter(r => studyMinutesOf(r) >= 240), color: pal.inkMuted }
       ];
     } else if (recordKindFilter === 'sport') {
       rows = [
-        { label: '0–5 km', items: list.filter(r => Number(r.km) < 5), color: '#e5492b' },
-        { label: '5–10 km', items: list.filter(r => Number(r.km) >= 5 && Number(r.km) < 10), color: '#203f91' },
-        { label: '10–21 km', items: list.filter(r => Number(r.km) >= 10 && Number(r.km) < 21.1), color: '#e4a334' },
-        { label: '21.1+ 半马', items: list.filter(r => Number(r.km) >= 21.1), color: '#262624' }
+        { label: '0–5 km', items: list.filter(r => Number(r.km) < 5), color: pal.sport },
+        { label: '5–10 km', items: list.filter(r => Number(r.km) >= 5 && Number(r.km) < 10), color: pal.study },
+        { label: '10–21 km', items: list.filter(r => Number(r.km) >= 10 && Number(r.km) < 21.1), color: pal.gold },
+        { label: '21.1+ 半马', items: list.filter(r => Number(r.km) >= 21.1), color: pal.inkMuted }
       ];
     } else {
       rows = [
-        { label: '🏃 短程 <10km', items: list.filter(r => r._kind === 'sport' && Number(r.km) < 10), color: '#e5492b' },
-        { label: '🏃 长距 ≥10km', items: list.filter(r => r._kind === 'sport' && Number(r.km) >= 10), color: '#e4a334' },
-        { label: '📚 专注 <120m', items: list.filter(r => r._kind === 'study' && studyMinutesOf(r) < 120), color: '#203f91' },
-        { label: '📚 深度 ≥120m', items: list.filter(r => r._kind === 'study' && studyMinutesOf(r) >= 120), color: '#262624' }
+        { label: '🏃 短程 <10km', items: list.filter(r => r._kind === 'sport' && Number(r.km) < 10), color: pal.sport },
+        { label: '🏃 长距 ≥10km', items: list.filter(r => r._kind === 'sport' && Number(r.km) >= 10), color: pal.gold },
+        { label: '📚 专注 <120m', items: list.filter(r => r._kind === 'study' && studyMinutesOf(r) < 120), color: pal.study },
+        { label: '📚 深度 ≥120m', items: list.filter(r => r._kind === 'study' && studyMinutesOf(r) >= 120), color: pal.inkMuted }
       ];
     }
   }
@@ -4539,6 +4746,8 @@ function openExternalRecord(key, triggerSelector = '') {
 
 /* ---------- Interactive Dual-Axis Trend Chart (Daily Bars / Interval Cumulative Line) ---------- */
 function recordsTrendChart(dataset) {
+  const pal = themePalette();
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
   const numDays = recordRangeFilter === '7d' ? 7 : 30;
   const is30d = numDays === 30;
   const isCum = recordTrendMode === 'cum';
@@ -4603,8 +4812,8 @@ function recordsTrendChart(dataset) {
     const getYMin = v => plotBottom - (v / maxMin) * plotH;
 
     let linesHtml = '<defs>'
-      + '<linearGradient id="rec-sp-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#e5492b" stop-opacity=".22"/><stop offset="100%" stop-color="#e5492b" stop-opacity=".01"/></linearGradient>'
-      + '<linearGradient id="rec-st-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#203f91" stop-opacity=".18"/><stop offset="100%" stop-color="#203f91" stop-opacity=".01"/></linearGradient>'
+      + '<linearGradient id="rec-sp-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="' + pal.sport + '" stop-opacity=".22"/><stop offset="100%" stop-color="' + pal.sport + '" stop-opacity=".01"/></linearGradient>'
+      + '<linearGradient id="rec-st-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="' + pal.study + '" stop-opacity=".18"/><stop offset="100%" stop-color="' + pal.study + '" stop-opacity=".01"/></linearGradient>'
       + '</defs>';
     if (showSport) {
       const spPts = days.map((d, i) => ({ x: getX(i), y: getYKm(d.cumKm) }));
@@ -4612,7 +4821,7 @@ function recordsTrendChart(dataset) {
       const spArea = spD + ' L' + spPts.at(-1).x.toFixed(1) + ',' + plotBottom + ' L' + spPts[0].x.toFixed(1) + ',' + plotBottom + ' Z';
       const lastD = days[numDays - 1];
       linesHtml += '<path d="' + spArea + '" fill="url(#rec-sp-grad)"/>';
-      linesHtml += '<path class="rd-smooth-line" d="' + spD + '" fill="none" stroke="#e5492b" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>';
+      linesHtml += '<path class="rd-smooth-line" d="' + spD + '" fill="none" stroke="' + pal.sport + '" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>';
       if (lastD.cumKm > 0) {
         linesHtml += '<text x="' + (getX(numDays - 1) - 4).toFixed(1) + '" y="' + Math.max(plotTop + 10, getYKm(lastD.cumKm) - 7).toFixed(1) + '" text-anchor="end" class="bar-val-s">' + lastD.cumKm.toFixed(1) + 'km</text>';
       }
@@ -4623,7 +4832,7 @@ function recordsTrendChart(dataset) {
       const stArea = stD + ' L' + stPts.at(-1).x.toFixed(1) + ',' + plotBottom + ' L' + stPts[0].x.toFixed(1) + ',' + plotBottom + ' Z';
       const lastD = days[numDays - 1];
       linesHtml += '<path d="' + stArea + '" fill="url(#rec-st-grad)"/>';
-      linesHtml += '<path class="rd-smooth-line" d="' + stD + '" fill="none" stroke="#203f91" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>';
+      linesHtml += '<path class="rd-smooth-line" d="' + stD + '" fill="none" stroke="' + pal.study + '" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>';
       if (lastD.cumMin > 0) {
         linesHtml += '<text x="' + (getX(numDays - 1) - 4).toFixed(1) + '" y="' + Math.min(plotBottom - 5, getYMin(lastD.cumMin) + 12).toFixed(1) + '" text-anchor="end" class="bar-val-l">' + lastD.cumMin + 'min</text>';
       }
@@ -4640,12 +4849,12 @@ function recordsTrendChart(dataset) {
       const showLbl = !is30d || i === 0 || i === numDays - 1 || i % 5 === 0 || isCur;
 
       let dots = '';
-      if (showSport) dots += '<circle cx="' + cx.toFixed(1) + '" cy="' + getYKm(v.cumKm).toFixed(1) + '" r="' + (isCur ? 4.8 : (is30d ? 2.4 : 3.4)) + '" fill="#e5492b" stroke="#f2f1e8" stroke-width="1.5"/>';
-      if (showStudy) dots += '<circle cx="' + cx.toFixed(1) + '" cy="' + getYMin(v.cumMin).toFixed(1) + '" r="' + (isCur ? 4.6 : (is30d ? 2.4 : 3.4)) + '" fill="#203f91" stroke="#ffffff" stroke-width="1.8"/>';
+      if (showSport) dots += '<circle cx="' + cx.toFixed(1) + '" cy="' + getYKm(v.cumKm).toFixed(1) + '" r="' + (isCur ? 4.8 : (is30d ? 2.4 : 3.4)) + '" fill="' + pal.sport + '" stroke="' + pal.surface + '" stroke-width="1.5"/>';
+      if (showStudy) dots += '<circle cx="' + cx.toFixed(1) + '" cy="' + getYMin(v.cumMin).toFixed(1) + '" r="' + (isCur ? 4.6 : (is30d ? 2.4 : 3.4)) + '" fill="' + pal.study + '" stroke="' + pal.surface + '" stroke-width="1.8"/>';
 
       return '<g class="bp-hit bar-col ' + (isPinned ? 'is-selected is-pinned' : isCur ? 'is-selected' : '') + '" data-action="select-date-bar" data-value="' + v.dk + '" data-focus-key="bar:' + v.dk + '" role="button" tabindex="0" aria-pressed="' + isPinned + '" aria-label="' + v.dk + ' 累计运动 ' + v.cumKm.toFixed(1) + ' 公里，累计学习 ' + v.cumMin + ' 分钟，当日 ' + v.items.length + ' 条记录">'
-        + '<rect class="bar-hit-bg" x="' + (plotLeft + i * colW).toFixed(1) + '" y="' + plotTop + '" width="' + colW.toFixed(1) + '" height="' + (plotH + 38).toFixed(1) + '" fill="' + (isPinned ? 'rgba(26,26,24,.10)' : isCur ? 'rgba(228,163,52,.14)' : 'transparent') + '" stroke="' + (isPinned ? '#1a1a18' : isCur ? 'rgba(26,26,24,.45)' : 'none') + '" stroke-width="' + (isPinned ? '1.5' : '1') + '"/>'
-        + (isCur ? '<line x1="' + cx.toFixed(1) + '" y1="' + plotTop + '" x2="' + cx.toFixed(1) + '" y2="' + plotBottom + '" stroke="#1a1a18" stroke-width="1" stroke-dasharray="2 2" opacity=".45"/>' : '')
+        + '<rect class="bar-hit-bg" x="' + (plotLeft + i * colW).toFixed(1) + '" y="' + plotTop + '" width="' + colW.toFixed(1) + '" height="' + (plotH + 38).toFixed(1) + '" fill="' + (isPinned ? (isCk ? pal.sportSoft : 'rgba(26,26,24,.10)') : isCur ? (isCk ? pal.studySoft : 'rgba(228,163,52,.14)') : 'transparent') + '" stroke="' + (isPinned ? pal.ink : isCur ? pal.axisLine : 'none') + '" stroke-width="' + (isPinned ? '1.5' : '1') + '"/>'
+        + (isCur ? '<line x1="' + cx.toFixed(1) + '" y1="' + plotTop + '" x2="' + cx.toFixed(1) + '" y2="' + plotBottom + '" stroke="' + pal.axisLine + '" stroke-width="1" stroke-dasharray="2 2" opacity=".45"/>' : '')
         + dots
         + (showLbl ? '<text x="' + cx.toFixed(1) + '" y="' + (plotBottom + 15) + '" text-anchor="middle" class="bar-x-main ' + (isCur ? 'is-active' : '') + '">' + (is30d ? dateLabel : wLabel) + '</text>' : '')
         + (!is30d ? '<text x="' + cx.toFixed(1) + '" y="' + (plotBottom + 28) + '" text-anchor="middle" class="bar-date">' + dateLabel + '</text>' : '')
@@ -4675,31 +4884,31 @@ function recordsTrendChart(dataset) {
         const leftX = midX - bw - gap / 2;
         const rightX = midX + gap / 2;
         bars += hKm
-          ? '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - hKm).toFixed(1) + '" width="' + bw + '" rx="1.5" height="' + hKm.toFixed(1) + '" fill="#e5492b"/>'
+          ? '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - hKm).toFixed(1) + '" width="' + bw + '" rx="1.5" height="' + hKm.toFixed(1) + '" fill="' + pal.sport + '"/>'
             + (!is30d ? '<text x="' + (leftX + bw / 2).toFixed(1) + '" y="' + (plotBottom - hKm - 3).toFixed(1) + '" text-anchor="middle" class="bar-val-s">' + (v.km >= 10 ? v.km.toFixed(1) : v.km.toFixed(1)) + 'k</text>' : '')
-          : '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - 2) + '" width="' + bw + '" height="2" fill="#d8d5ca"/>';
+          : '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - 2) + '" width="' + bw + '" height="2" fill="' + pal.pixelOff + '"/>';
         bars += hMin
-          ? '<rect x="' + rightX.toFixed(1) + '" y="' + (plotBottom - hMin).toFixed(1) + '" width="' + bw + '" rx="1.5" height="' + hMin.toFixed(1) + '" fill="#203f91"/>'
+          ? '<rect x="' + rightX.toFixed(1) + '" y="' + (plotBottom - hMin).toFixed(1) + '" width="' + bw + '" rx="1.5" height="' + hMin.toFixed(1) + '" fill="' + pal.study + '"/>'
             + (!is30d ? '<text x="' + (rightX + bw / 2).toFixed(1) + '" y="' + (plotBottom - hMin - 3).toFixed(1) + '" text-anchor="middle" class="bar-val-l">' + v.min + 'm</text>' : '')
-          : '<rect x="' + rightX.toFixed(1) + '" y="' + (plotBottom - 2) + '" width="' + bw + '" height="2" fill="#d8d5ca"/>';
+          : '<rect x="' + rightX.toFixed(1) + '" y="' + (plotBottom - 2) + '" width="' + bw + '" height="2" fill="' + pal.pixelOff + '"/>';
       } else if (showSport) {
         const bw = is30d ? 8.5 : 26;
         const leftX = midX - bw / 2;
         bars += hKm
-          ? '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - hKm).toFixed(1) + '" width="' + bw + '" rx="1.5" height="' + hKm.toFixed(1) + '" fill="' + (isToday ? '#e5492b' : '#c63b21') + '"/>'
+          ? '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - hKm).toFixed(1) + '" width="' + bw + '" rx="1.5" height="' + hKm.toFixed(1) + '" fill="' + (isToday ? pal.sport : pal.sportDeep) + '"/>'
             + (!is30d ? '<text x="' + midX.toFixed(1) + '" y="' + (plotBottom - hKm - 3).toFixed(1) + '" text-anchor="middle" class="bar-val-s">' + v.km.toFixed(1) + 'k</text>' : '')
-          : '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - 2) + '" width="' + bw + '" height="2" fill="#d8d5ca"/>';
+          : '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - 2) + '" width="' + bw + '" height="2" fill="' + pal.pixelOff + '"/>';
       } else {
         const bw = is30d ? 8.5 : 26;
         const leftX = midX - bw / 2;
         bars += hMin
-          ? '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - hMin).toFixed(1) + '" width="' + bw + '" rx="1.5" height="' + hMin.toFixed(1) + '" fill="' + (isToday ? '#203f91' : '#1b357c') + '"/>'
+          ? '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - hMin).toFixed(1) + '" width="' + bw + '" rx="1.5" height="' + hMin.toFixed(1) + '" fill="' + (isToday ? pal.study : pal.studyDeep) + '"/>'
             + (!is30d ? '<text x="' + midX.toFixed(1) + '" y="' + (plotBottom - hMin - 3).toFixed(1) + '" text-anchor="middle" class="bar-val-l">' + v.min + 'm</text>' : '')
-          : '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - 2) + '" width="' + bw + '" height="2" fill="#d8d5ca"/>';
+          : '<rect x="' + leftX.toFixed(1) + '" y="' + (plotBottom - 2) + '" width="' + bw + '" height="2" fill="' + pal.pixelOff + '"/>';
       }
 
       return '<g class="bp-hit bar-col ' + (isPinned ? 'is-selected is-pinned' : isCur ? 'is-selected' : '') + '" data-action="select-date-bar" data-value="' + v.dk + '" data-focus-key="bar:' + v.dk + '" role="button" tabindex="0" aria-pressed="' + isPinned + '" aria-label="' + v.dk + ' 运动 ' + v.km.toFixed(1) + ' 公里，学习 ' + v.min + ' 分钟，共 ' + v.items.length + ' 条记录">'
-        + '<rect class="bar-hit-bg" x="' + cx.toFixed(1) + '" y="' + plotTop + '" width="' + colW.toFixed(1) + '" height="' + (plotH + 38).toFixed(1) + '" fill="' + (isPinned ? 'rgba(26,26,24,.10)' : isCur ? 'rgba(228,163,52,.14)' : 'transparent') + '" stroke="' + (isPinned ? '#1a1a18' : isCur ? 'rgba(26,26,24,.45)' : 'none') + '" stroke-width="' + (isPinned ? '1.5' : '1') + '"/>'
+        + '<rect class="bar-hit-bg" x="' + cx.toFixed(1) + '" y="' + plotTop + '" width="' + colW.toFixed(1) + '" height="' + (plotH + 38).toFixed(1) + '" fill="' + (isPinned ? (isCk ? pal.sportSoft : 'rgba(26,26,24,.10)') : isCur ? (isCk ? pal.studySoft : 'rgba(228,163,52,.14)') : 'transparent') + '" stroke="' + (isPinned ? pal.ink : isCur ? pal.axisLine : 'none') + '" stroke-width="' + (isPinned ? '1.5' : '1') + '"/>'
         + bars
         + (showLbl ? '<text x="' + midX.toFixed(1) + '" y="' + (plotBottom + 15) + '" text-anchor="middle" class="bar-x-main ' + (isCur ? 'is-active' : '') + '">' + (is30d ? dateLabel : wLabel) + '</text>' : '')
         + (!is30d ? '<text x="' + midX.toFixed(1) + '" y="' + (plotBottom + 28) + '" text-anchor="middle" class="bar-date">' + dateLabel + '</text>' : '')
@@ -4711,7 +4920,7 @@ function recordsTrendChart(dataset) {
   const svg = '<svg class="line-chart dual-axis-trend" viewBox="0 0 540 186" role="img" aria-label="' + (recordPersonFilter === 'mine' ? '本人' : '全员') + '近' + numDays + '天' + (isCum ? '累计折线图' : '每日柱状图') + '，按北京时间归日，方向键或点击选择日期">'
     + gridHtml
     + axisTitlesHtml
-    + '<path d="M' + plotLeft + ' ' + plotBottom + 'H' + plotRight + '" stroke="#262624" stroke-width="1.1" opacity=".65"/>'
+    + '<path d="M' + plotLeft + ' ' + plotBottom + 'H' + plotRight + '" stroke="' + pal.axisLine + '" stroke-width="1.1" opacity=".65"/>'
     + '<path class="cross" d="M12 8V20M6 14H18M528 8V20M522 14H534"/>'
     + chartSvgBody
     + '</svg>';
@@ -4753,8 +4962,8 @@ function recordsTrendChart(dataset) {
     + '</div>'
     + '</div>';
 
-  const legendHtml = (showSport ? '<span><i style="background:#e5492b"></i>运动 KM（左轴）</span>' : '')
-    + (showStudy ? '<span><i style="background:#203f91"></i>学习 MIN（右轴）</span>' : '')
+  const legendHtml = (showSport ? '<span><i style="background:' + pal.sport + '"></i>运动 KM（左轴）</span>' : '')
+    + (showStudy ? '<span><i style="background:' + pal.study + '"></i>学习 MIN（右轴）</span>' : '')
     + (recordRangeFilter === 'all' ? '<span>主图展示近 30 天 · 卡墙含历史小票</span>' : '');
 
   const outOfRangeBanner = !chartDay
@@ -4797,8 +5006,10 @@ function buildReceiptCardMarkup(r, seqIndex, totalInList) {
   const stampNo = pad(displaySeq).padStart(3, '0');
   const syncErrMsg = r.syncError || recPendingOp?.lastError || '';
 
+  const pal = themePalette();
+  const receiptStyle = ' style="--ck-receipt-bg:' + pal.receiptBg + ';--ck-receipt-border:' + pal.receiptBorder + '"';
   if (r._kind === 'study') {
-    return '<article class="record-card is-study-receipt">'
+    return '<article class="record-card is-study-receipt"' + receiptStyle + '>'
       + '<div class="record-stamp"><span>STUDY RECEIPT //' + stampNo + ' ' + syncPillMarkup(r) + '</span><span>' + icon('clock') + ' ' + r._bjDate + ' · ' + esc(r.time || '') + '</span></div>'
       + (syncErrMsg ? '<div class="ck-record-sync-err">同步失败：' + esc(syncErrMsg) + '</div>' : '')
       + '<div class="record-hero-km is-study"><strong>' + rStudyMin + ' <em>MIN</em></strong><span>' + esc(r.person) + ' · ' + rStudyHrs.toFixed(1) + ' h · ' + (studyFocusLevels[r.focus]?.[0] || '🧠') + ' ' + (studyFocusLevels[r.focus]?.[1] || '专注') + '</span></div>'
@@ -4810,7 +5021,7 @@ function buildReceiptCardMarkup(r, seqIndex, totalInList) {
       + '<div class="record-actions"><button type="button" class="like-btn ' + (r.liked ? 'liked' : '') + '" data-action="like-unified" data-value="' + r._key + '" aria-pressed="' + !!r.liked + '">' + icon('heart') + ' ' + (r.likes || '赞一个') + '</button>' + recRetryBtn + '<button type="button" id="receipt-edit-btn" class="edit-btn" data-action="edit-unified" data-value="' + r._key + '">编辑</button><button type="button" class="delete-btn" data-action="delete-unified" data-value="' + r._key + '">删除这条</button></div>'
       + '</article>';
   }
-  return '<article class="record-card">'
+  return '<article class="record-card"' + receiptStyle + '>'
     + '<div class="record-stamp"><span>RUN RECEIPT //' + stampNo + ' ' + syncPillMarkup(r) + '</span><span>' + icon('clock') + ' ' + r._bjDate + ' · ' + esc(r.time || '') + '</span></div>'
     + (syncErrMsg ? '<div class="ck-record-sync-err">同步失败：' + esc(syncErrMsg) + '</div>' : '')
     + '<div class="record-hero-km"><strong>' + Number(r.km).toFixed(2) + ' <em>KM</em></strong><span>' + esc(r.person) + ' ' + (feelings[r.feel]?.[0] || '🏃') + ' · ' + (feelings[r.feel]?.[1] || '') + '</span></div>'
@@ -5222,7 +5433,7 @@ function people() {
         + '</div>';
     }).join('') + '</div></div>'
     + '<aside class="people-brief">'
-    + '<div class="brief-sunrise-art"><svg viewBox="0 0 360 110" aria-hidden="true"><defs><pattern id="sun-grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="#9996" stroke-width=".25"/></pattern></defs><rect width="360" height="110" fill="url(#sun-grid)" opacity=".45"/><path d="M18 82H342" stroke="#262624" stroke-width="1.5"/><path d="M90 82A90 90 0 0 1 270 82" fill="rgba(229,73,43,.14)" stroke="#e5492b" stroke-width="2"/><circle cx="180" cy="82" r="24" fill="#e5492b"/><text x="180" y="102" text-anchor="middle" style="font:700 9px var(--mono);fill:#6e6d65">06:10 RUN  ·  08:30 STUDY  ·  PK</text></svg></div>'
+    + '<div class="brief-sunrise-art"><svg viewBox="0 0 360 110" aria-hidden="true"><defs><pattern id="sun-grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="#9996" stroke-width=".25"/></pattern></defs><rect width="360" height="110" fill="url(#sun-grid)" opacity=".45"/><path d="M18 82H342" stroke="' + themePalette().axisLine + '" stroke-width="1.5"/><path d="M90 82A90 90 0 0 1 270 82" fill="rgba(229,73,43,.14)" stroke="#e5492b" stroke-width="2"/><circle cx="180" cy="82" r="24" fill="#e5492b"/><text x="180" y="102" text-anchor="middle" style="font:700 9px var(--mono);fill:' + themePalette().inkDim + '">06:10 RUN  ·  08:30 STUDY  ·  PK</text></svg></div>'
     + '<div class="brief-head">' + icon('target') + '<div><strong>明日双轨行动清单</strong><small>跑步 ' + nextRun() + ' · 学习 ' + nextStudy() + '</small></div></div>'
     + '<ul class="prep-list">'
     + '<li><span>01</span><div><strong>睡前备好跑鞋与耳机</strong><small>闹钟一响即刻出发，不给赖床留余地</small></div></li>'
@@ -5470,7 +5681,7 @@ function openPixelProgressDemoModal() {
     + '<select id="ppb-m-state"><option value="loading">loading</option><option value="paused">paused</option><option value="success">success</option><option value="error">error</option><option value="indeterminate">indeterminate</option></select>'
     + '</div>'
     + '<div id="ppb-m-live" style="margin-top:10px"></div>'
-    + '<div id="ppb-m-rings" style="margin-top:14px;display:flex;gap:12px;flex-wrap:wrap;justify-content:space-around;padding-top:12px;border-top:1px solid #393530">'
+    + '<div id="ppb-m-rings" style="margin-top:14px;display:flex;gap:12px;flex-wrap:wrap;justify-content:space-around;padding-top:12px;border-top:1px solid ' + themePalette().axisLine + '">'
     + ringMilestones.map(rm => PixelProgressBar.renderRingHtml({ progress: rm.p, variant: rm.v, size: 96, thickness: 18, state: rm.p === 100 ? 'success' : 'loading', label: rm.lbl, showStatus: false })).join('')
     + '</div>'
     + '</div></div>';
@@ -5555,9 +5766,12 @@ function openSettingsDialog() {
     ? '<div class="ck-settings-snap-bar"><span>已保留上次恢复前快照（' + esc(preSnap.backup.name) + ' · 运动 ' + preSnap.backup.records.length + ' 条 / 学习 ' + (preSnap.backup.studyRecords || []).length + ' 条）</span><button type="button" id="rollback-import-btn">恢复到导入前</button></div>'
     : '';
 
+  const themeRow = window.sigmaTheme && typeof window.sigmaTheme.renderSettingsToggleHtml === 'function'
+    ? window.sigmaTheme.renderSettingsToggleHtml()
+    : '';
   const html = ''
     + '<section class="ck-settings-group" aria-labelledby="sg-focus"><h4 id="sg-focus" class="ck-settings-group-title">专注与动效</h4>' + strictRow + motionRow + '</section>'
-    + '<section class="ck-settings-group" aria-labelledby="sg-profile"><h4 id="sg-profile" class="ck-settings-group-title">个人显示</h4>' + renameRow + '</section>'
+    + '<section class="ck-settings-group" aria-labelledby="sg-profile"><h4 id="sg-profile" class="ck-settings-group-title">外观与个人显示</h4>' + themeRow + renameRow + '</section>'
     + '<section class="ck-settings-group" aria-labelledby="sg-data"><h4 id="sg-data" class="ck-settings-group-title">数据备份</h4>'
     + syncSummaryBar
     + '<button type="button" class="settings-link" id="export-data">↗ 导出完整数据备份 .json</button>'
@@ -5575,6 +5789,9 @@ function openSettingsDialog() {
     + '</section>';
 
   openEditor('设置与备份', html, null);
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.enhanceSettingsDialog === 'function') {
+    window.sigmaMobileUX.enhanceSettingsDialog($('#editor-body'));
+  }
   syncMotion();
   const firstSettingCtrl = $('#strict-study-toggle') || $('#motion-toggle:not(:disabled)') || $('#settings-rename');
   if (firstSettingCtrl) firstSettingCtrl.focus({ preventScroll: true });
@@ -5749,24 +5966,26 @@ document.addEventListener('change', async e => {
 });
 
 function poster() {
+  const pal = themePalette();
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
   const c = document.createElement('canvas'); c.width = 1080; c.height = 1440;
   const ctx = c.getContext('2d');
-  ctx.fillStyle = '#f2f1e8'; ctx.fillRect(0, 0, 1080, 1440);
-  ctx.fillStyle = '#203f91'; ctx.fillRect(0, 150, 1080, 850);
-  ctx.fillStyle = '#262624'; ctx.font = 'bold 44px Bahnschrift, Arial'; ctx.fillText('↗ RUN & STUDY LOG', 65, 95);
+  ctx.fillStyle = pal.canvasBg; ctx.fillRect(0, 0, 1080, 1440);
+  ctx.fillStyle = isCk ? pal.surface : pal.study; ctx.fillRect(0, 150, 1080, 850);
+  ctx.fillStyle = pal.ink; ctx.font = 'bold 44px Bahnschrift, Arial'; ctx.fillText('↗ RUN & STUDY LOG', 65, 95);
   ctx.font = '24px monospace'; ctx.fillText(today(), 780, 95);
-  ctx.fillStyle = '#f2f1e8'; ctx.font = '900 96px Bahnschrift, Arial'; ctx.fillText('SMALL STEPS.', 65, 460);
-  ctx.fillStyle = '#e4a334'; ctx.fillText('EVERY DAY.', 65, 570);
+  ctx.fillStyle = isCk ? pal.ink : '#f2f1e8'; ctx.font = '900 96px Bahnschrift, Arial'; ctx.fillText('SMALL STEPS.', 65, 460);
+  ctx.fillStyle = pal.gold; ctx.fillText('EVERY DAY.', 65, 570);
   const r = mine()[0], s = mineStudy()[0];
   ctx.save(); ctx.translate(70, 790); ctx.rotate(-.06);
-  ctx.fillStyle = '#f2f1e8'; ctx.fillRect(0, 0, 920, 165);
-  ctx.strokeStyle = '#e5492b'; ctx.lineWidth = 4; ctx.strokeRect(10, 10, 900, 145);
-  ctx.fillStyle = '#e5492b'; ctx.font = '900 70px Bahnschrift, Arial';
+  ctx.fillStyle = pal.receiptBg; ctx.fillRect(0, 0, 920, 165);
+  ctx.strokeStyle = pal.sport; ctx.lineWidth = 4; ctx.strokeRect(10, 10, 900, 145);
+  ctx.fillStyle = pal.sport; ctx.font = '900 70px Bahnschrift, Arial';
   ctx.fillText((r?.km || 0).toFixed(1) + ' KM   |   ' + (s?.hours || 0).toFixed(1) + ' H STUDY', 32, 105);
   ctx.restore();
-  ctx.fillStyle = '#262624'; ctx.font = '46px Georgia, serif'; ctx.fillText(state.name + ' · 运动 · 学习 · 自律', 65, 1135);
+  ctx.fillStyle = pal.ink; ctx.font = '46px Georgia, serif'; ctx.fillText(state.name + ' · 运动 · 学习 · 自律', 65, 1135);
   ctx.font = '26px monospace'; ctx.fillText('CHECK IN / ' + today(), 65, 1210);
-  ctx.strokeStyle = '#262624'; ctx.beginPath(); ctx.moveTo(65, 1290); ctx.lineTo(1015, 1290); ctx.stroke();
+  ctx.strokeStyle = pal.axisLine; ctx.beginPath(); ctx.moveTo(65, 1290); ctx.lineTo(1015, 1290); ctx.stroke();
   ctx.font = '24px Bahnschrift, Arial'; ctx.fillText('RUN · STUDY · SELF-DISCIPLINE', 65, 1355);
   c.toBlob(b => { if (b) downloadBlob(b, 'run-study-poster-' + today() + '.png'); }, 'image/png');
 }
@@ -6465,7 +6684,7 @@ document.addEventListener('click', async e => {
           operationId: nextOpId('hblog'),
           coalesceKey: 'hblog:' + state.name + ':' + editDate,
           kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT',
-          payload: { person: state.name, date: editDate, habitIds: nextDone }
+          payload: { baseVersion: Number(state.dataVersion) || 1, person: state.name, date: editDate, habitIds: nextDone }
         });
       }
       persistLocalOnly();
@@ -6987,14 +7206,14 @@ document.addEventListener('click', async e => {
     const arr = state.habitLogs[dk] || [];
     state.habitLogs[dk] = arr.includes(hid) ? arr.filter(id => id !== hid) : [...arr, hid];
     persistLocalOnly(); render(true);
-    queueOrSendWriteOp({ operationId: nextOpId('hblog'), coalesceKey: 'hblog:' + state.name + ':' + dk, kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT', payload: { person: state.name, date: dk, habitIds: state.habitLogs[dk] } });
+    queueOrSendWriteOp({ operationId: nextOpId('hblog'), coalesceKey: 'hblog:' + state.name + ':' + dk, kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT', payload: { baseVersion: Number(state.dataVersion) || 1, person: state.name, date: dk, habitIds: state.habitLogs[dk] } });
     return;
   }
   if (a === 'toggle-habit') {
     const arr = state.habitLogs[today()] || [];
     state.habitLogs[today()] = arr.includes(v) ? arr.filter(id => id !== v) : [...arr, v];
     persistLocalOnly(); render(true);
-    queueOrSendWriteOp({ operationId: nextOpId('hblog'), coalesceKey: 'hblog:' + state.name + ':' + today(), kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT', payload: { person: state.name, date: today(), habitIds: state.habitLogs[today()] } });
+    queueOrSendWriteOp({ operationId: nextOpId('hblog'), coalesceKey: 'hblog:' + state.name + ':' + today(), kind: 'habit-log', endpoint: '/habit-logs', method: 'PUT', payload: { baseVersion: Number(state.dataVersion) || 1, person: state.name, date: today(), habitIds: state.habitLogs[today()] } });
     return;
   }
   if (a === 'add-habit') {
@@ -7125,13 +7344,15 @@ document.addEventListener('click', async e => {
     const [kind, idStr] = v.split(':'), id = Number(idStr);
     openEditor('删除这条打卡记录？', '<p>确认删除选中的' + (kind === 'study' ? '学习（将同步扣减关联目标小时）' : '运动') + '记录？统计图表将同步更新。</p>', async () => {
       const delOpId = nextOpId('del');
+      const targetRec = (kind === 'study' ? state.studyRecords : state.records).find(x => x.id === id);
+      const delBaseVersion = Number(targetRec?.version) || 1;
       if (isServerOnline) {
         markSelfOpId(delOpId);
-        const res = await serverFetch('/records/' + kind + '/' + id, 'DELETE', { person: state.name, operationId: delOpId });
+        const res = await serverFetch('/records/' + kind + '/' + id, 'DELETE', { person: state.name, baseVersion: delBaseVersion, operationId: delOpId });
         if (!res.ok && res.status !== 0) { toast(res.error || '删除失败'); return false; }
-        if (!res.ok) enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name }, status: 'failed', lastError: res.error || '网络异常' });
+        if (!res.ok) enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name, baseVersion: delBaseVersion }, status: 'failed', lastError: res.error || '网络异常' });
       } else {
-        enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name }, status: 'pending', lastError: '' });
+        enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name, baseVersion: delBaseVersion }, status: 'pending', lastError: '' });
       }
       if (kind === 'study') state.studyRecords = state.studyRecords.filter(x => x.id !== id);
       else state.records = state.records.filter(x => x.id !== id);
@@ -7205,7 +7426,7 @@ function openCheckin(mode = 'sport', targetId = null, personName = state.name, o
     if (saved.photoInIdb && !draft.photo) {
       const key = draftStorageKey(mode);
       const restoreOpId = draft.operationId;
-      draftPhotoIdbGet(key).then(dataUrl => {
+      readCheckinDraftPhoto(key, restoreOpId).then(dataUrl => {
         if (!draft || draft.operationId !== restoreOpId) return;
         if (dataUrl) {
           draft.photo = dataUrl;
@@ -7430,6 +7651,9 @@ function drawModal() {
       el.addEventListener('touchend', onEnd);
     });
   }
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.enhanceCheckinForm === 'function') {
+    window.sigmaMobileUX.enhanceCheckinForm(root, { mode: draft.mode });
+  }
   const focusTarget = (draft.saveState === 'failed' || draft.saveState === 'local-failed' ? $('[data-modal="save"]') : $('.modal-mode-switch button.active'))
     || $('.ck-core input, .ck-core select')
     || $('.close-modal');
@@ -7473,6 +7697,9 @@ function finalizeCheckinSave(savedMode, savedRec, who) {
     return;
   }
   state = next;
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.recordLastInput === 'function') {
+    window.sigmaMobileUX.recordLastInput(savedMode, savedRec);
+  }
   if (queued && !demo) queueSavedCheckin(savedMode, savedRec);
   recordSelectKey = savedMode + ':' + savedRec.id;
   newlyArchivedRecordKey = recordSelectKey;
@@ -7587,7 +7814,7 @@ $('#modal-root').addEventListener('click', async e => {
       if (savedOther.photoInIdb && !draft.photo) {
         const k = draftStorageKey(v);
         const rop = draft.operationId;
-        draftPhotoIdbGet(k).then(du => {
+        readCheckinDraftPhoto(k, rop).then(du => {
           if (!draft || draft.operationId !== rop) return;
           if (du) { draft.photo = du; draft.photoRestoreWarning = false; }
           else { draft.photoRestoreWarning = true; }
@@ -7811,7 +8038,9 @@ document.addEventListener('keydown', e => {
 
 function celebrate() {
   if (document.body.classList.contains('motion-paused') || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  $('#confetti').innerHTML = Array.from({ length: 60 }, () => '<i class="confetti-piece" style="left:' + Math.random() * 100 + '%;background:' + ['#e5492b', '#203f91', '#e4a334', '#f2f1e8'][Math.floor(Math.random() * 4)] + ';--drift:' + (Math.random() - .5) * 300 + 'px;animation-delay:' + Math.random() * .5 + 's;transform:rotate(' + Math.random() * 360 + 'deg)"></i>').join('');
+  const p = themePalette();
+  const confettiPal = [p.sport, p.study, p.gold, p.ink];
+  $('#confetti').innerHTML = Array.from({ length: 60 }, () => '<i class="confetti-piece" style="left:' + Math.random() * 100 + '%;background:' + confettiPal[Math.floor(Math.random() * 4)] + ';--drift:' + (Math.random() - .5) * 300 + 'px;animation-delay:' + Math.random() * .5 + 's;transform:rotate(' + Math.random() * 360 + 'deg)"></i>').join('');
   setTimeout(() => $('#confetti').innerHTML = '', 3500);
 }
 
@@ -8569,7 +8798,7 @@ function drawPixelMatrix(canvas, phase = 0) {
   const theme = canvas.dataset.pixelTheme || 'blue';
 
   if (theme === 'lightning') {
-    const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+    const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('pixel') : Math.min(window.devicePixelRatio || 1, 2);
     const bw = Math.round(w * dpr);
     const bh = Math.round(h * dpr);
     if (canvas.width !== bw || canvas.height !== bh) {
@@ -8792,7 +9021,7 @@ function drawPixelMatrix(canvas, phase = 0) {
   }
 
   if (theme === 'flame') {
-    const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+    const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('pixel') : Math.min(window.devicePixelRatio || 1, 2);
     const bw = Math.round(w * dpr);
     const bh = Math.round(h * dpr);
     if (canvas.width !== bw || canvas.height !== bh) {
@@ -9001,7 +9230,7 @@ function drawPixelMatrix(canvas, phase = 0) {
 
 
   if (theme === 'storm') {
-    const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+    const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('pixel') : Math.min(window.devicePixelRatio || 1, 2);
     const bw = Math.round(w * dpr);
     const bh = Math.round(h * dpr);
     if (canvas.width !== bw || canvas.height !== bh) {
@@ -9317,7 +9546,7 @@ function drawPixelMatrix(canvas, phase = 0) {
   }
 
   if (theme === 'frost') {
-    const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+    const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('pixel') : Math.min(window.devicePixelRatio || 1, 2);
     const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
     if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -9707,7 +9936,13 @@ function drawPixelMatrix(canvas, phase = 0) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
-  const palettes = {
+  const isCk = !!(window.sigmaTheme && window.sigmaTheme.isCockpit());
+  const p = themePalette();
+  const palettes = isCk ? {
+    orange: [p.pixelOff, p.sportSoft, p.pixelOn, p.gold],
+    black:  [p.pixelOff, p.studySoft, p.pixelOn, p.pixelAccent],
+    blue:   [p.pixelOff, p.studySoft, p.pixelAccent, p.pixelOn]
+  } : {
     orange: [
       'rgba(255, 246, 214, 0.36)',
       'rgba(229, 73, 43, 0.42)',
@@ -9805,12 +10040,13 @@ function drawArenaCanvas(canvas, nowMs) {
   const w = canvas.clientWidth || 440;
   const h = canvas.clientHeight || 215;
   if (!w || !h) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, window.innerWidth <= 540 ? 1.5 : 2);
+  const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('arena') : Math.min(window.devicePixelRatio || 1, 2);
   const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
   if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.imageSmoothingEnabled = false;
   ctx.clearRect(0, 0, w, h);
+  const pal = themePalette();
 
   const isPaused = document.body.classList.contains('motion-paused') || (typeof reducedMotion !== 'undefined' && reducedMotion.matches);
   const st = canvas._arenaState || (canvas._arenaState = { sparks: [], lastU: 0, lastMs: nowMs });
@@ -9837,7 +10073,7 @@ function drawArenaCanvas(canvas, nowMs) {
     const ap = toPx(arenaStadiumPoint(au));
     const snapX = Math.round(ap.x / 3) * 3;
     const snapY = Math.round((ap.y + ((i % 3) - 1) * 6 * scale) / 3) * 3;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(32, 63, 145, 0.24)' : 'rgba(229, 73, 43, 0.24)';
+    ctx.fillStyle = i % 2 === 0 ? pal.studySoft : pal.sportSoft;
     ctx.fillRect(snapX, snapY, 3, 3);
   }
 
@@ -9857,7 +10093,7 @@ function drawArenaCanvas(canvas, nowMs) {
           vy: -ty * (sprinting ? 14 : 6) - 12 + (Math.random() - 0.5) * 24,
           life: sprinting ? 0.55 : 0.38,
           maxLife: sprinting ? 0.55 : 0.38,
-          clr: sprinting ? (k === 0 ? '#e5492b' : k === 1 ? '#f59e0b' : '#0284c7') : (Math.random() < 0.5 ? '#e5492b' : '#d97706')
+          clr: sprinting ? (k === 0 ? pal.sport : k === 1 ? pal.gold : pal.study) : (Math.random() < 0.5 ? pal.sport : pal.gold)
         });
       }
     }
@@ -9877,7 +10113,7 @@ function drawArenaCanvas(canvas, nowMs) {
   } else {
     for (let i = 1; i <= 5; i++) {
       const sp = toPx(arenaStadiumPoint(u - i * 0.011));
-      ctx.fillStyle = i <= 2 ? 'rgba(255, 208, 38, 0.75)' : 'rgba(229, 73, 43, 0.48)';
+      ctx.fillStyle = i <= 2 ? pal.gold : pal.sportSoft;
       ctx.fillRect(Math.round(sp.x / 3) * 3 - 2, Math.round((sp.y + (i % 2 ? 4 : -4)) / 3) * 3, 3, 3);
     }
   }
@@ -9889,16 +10125,16 @@ function drawArenaCanvas(canvas, nowMs) {
     const ratio = 1 - i / (trailSteps + 1);
     const sz = Math.max(4, Math.round((sprinting ? 10 : 8) * (0.45 + 0.55 * ratio)));
     ctx.globalAlpha = ratio * (sprinting ? 0.78 : 0.54);
-    ctx.fillStyle = i <= 2 ? (sprinting ? '#0284c7' : '#f59e0b') : '#e5492b';
+    ctx.fillStyle = i <= 2 ? (sprinting ? pal.study : pal.gold) : pal.sport;
     ctx.fillRect(Math.round(tp.x - sz / 2), Math.round(tp.y - sz / 2), sz, sz);
   }
   ctx.globalAlpha = 1;
 
   const cur = toPx(arenaStadiumPoint(u));
   const coreSize = sprinting ? 11 : 9;
-  ctx.fillStyle = '#1a1a18';
+  ctx.fillStyle = pal.ink;
   ctx.fillRect(Math.round(cur.x - coreSize / 2) - 2, Math.round(cur.y - coreSize / 2) - 2, coreSize + 4, coreSize + 4);
-  ctx.fillStyle = sprinting ? '#0284c7' : '#e5492b';
+  ctx.fillStyle = sprinting ? pal.study : pal.sport;
   ctx.fillRect(Math.round(cur.x - coreSize / 2), Math.round(cur.y - coreSize / 2), coreSize, coreSize);
 
   if (sprinting) {
@@ -9918,7 +10154,7 @@ function drawComboParticlesCanvas(canvas, nowMs) {
   if (!ctx) return;
   const w = canvas.clientWidth || 320, h = canvas.clientHeight || 96;
   if (!w || !h) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const dpr = window.sigmaMobileCharts ? window.sigmaMobileCharts.getCanvasDpr('particles') : Math.min(window.devicePixelRatio || 1, 1.5);
   const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
   if (canvas.width !== bw || canvas.height !== bh) { canvas.width = bw; canvas.height = bh; }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -9928,10 +10164,11 @@ function drawComboParticlesCanvas(canvas, nowMs) {
   const tier = Number(canvas.closest('[data-combo-tier]')?.dataset.comboTier || 0);
   const isPaused = document.body.classList.contains('motion-paused') || (typeof reducedMotion !== 'undefined' && reducedMotion.matches);
   const count = tier <= 0 ? 6 : (8 + tier * 5);
-  const colors = tier >= 5 ? ['#38bdf8', '#ffd026', '#fffbe0', '#ff5a2f']
-    : tier >= 3 ? ['#38bdf8', '#ff6b3d', '#ffd026']
-    : tier >= 1 ? ['#ff6b3d', '#ffd026']
-    : ['rgba(148,163,184,0.65)', 'rgba(56,189,248,0.55)'];
+  const pal = themePalette();
+  const colors = tier >= 5 ? [pal.study, pal.gold, pal.ink, pal.sport]
+    : tier >= 3 ? [pal.study, pal.sport, pal.gold]
+    : tier >= 1 ? [pal.sport, pal.gold]
+    : [pal.inkDim, pal.studySoft];
   const t = isPaused ? 1.2 : nowMs * 0.001;
   for (let i = 0; i < count; i++) {
     const seed = (i * 1.618) % 1;
@@ -10055,15 +10292,54 @@ function triggerCheckinFeedback(opts) {
   }
   if (retryBtn) retryBtn.addEventListener('click', () => dismiss({ restoreFocus: false }));
 
+  if (window.sigmaMobileUX && typeof window.sigmaMobileUX.enhanceFeedbackReceipt === 'function') {
+    window.sigmaMobileUX.enhanceFeedbackReceipt(root, opts, {
+      onUndo: async recordKey => {
+        const [kind, idStr] = String(recordKey || '').split(':');
+        const id = Number(idStr);
+        if (!kind || !Number.isFinite(id)) return;
+        const delOpId = nextOpId('del');
+        const targetRec = (kind === 'study' ? state.studyRecords : state.records).find(x => x.id === id);
+        const delBaseVersion = Number(targetRec?.version) || 1;
+        if (isServerOnline) {
+          markSelfOpId(delOpId);
+          const res = await serverFetch('/records/' + kind + '/' + id, 'DELETE', { person: state.name, baseVersion: delBaseVersion, operationId: delOpId });
+          if (!res.ok && res.status !== 0) { toast(res.error || '撤回失败'); return; }
+          if (!res.ok) enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name, baseVersion: delBaseVersion }, status: 'failed', lastError: res.error || '网络异常' });
+        } else {
+          enqueuePendingOp({ operationId: delOpId, kind: 'delete', endpoint: '/records/' + kind + '/' + id, method: 'DELETE', payload: { person: state.name, baseVersion: delBaseVersion }, status: 'pending', lastError: '' });
+        }
+        if (kind === 'study') state.studyRecords = state.studyRecords.filter(x => x.id !== id);
+        else state.records = state.records.filter(x => x.id !== id);
+        recomputeStudyTargetDoneHours();
+        if (recordSelectKey === recordKey) recordSelectKey = '';
+        if (newlyArchivedRecordKey === recordKey) newlyArchivedRecordKey = '';
+        dismiss({ restoreFocus: false });
+        persistLocalOnly();
+        render(true);
+        toast('已撤回本次打卡记录。');
+      },
+      onPoster: () => {
+        poster();
+        toast('战报图已生成并开始下载。');
+      },
+      onRanking: () => {
+        dismiss({ restoreFocus: false });
+        navigate('ranking');
+      }
+    });
+  }
+
   if (isPaused) return;
 
+  const pal = themePalette();
   const parts = Array.from({ length: 24 }, (_, i) => {
     const ang = (i / 24) * Math.PI * 2 + (Math.random() - 0.5) * 0.22;
     const dist = 68 + Math.random() * 54;
     return {
       ang, dist,
       sz: i % 3 === 0 ? 5 : 4,
-      clr: isStudy ? (i % 3 === 0 ? '#1a1a18' : i % 2 === 0 ? '#203f91' : '#4a6fd4') : (i % 3 === 0 ? '#1a1a18' : i % 2 === 0 ? '#e5492b' : '#e4a334')
+      clr: isStudy ? (i % 3 === 0 ? pal.ink : i % 2 === 0 ? pal.study : pal.studyDeep) : (i % 3 === 0 ? pal.ink : i % 2 === 0 ? pal.sport : pal.gold)
     };
   });
 
@@ -10127,13 +10403,21 @@ function initPixelMatrices() {
       hero.prepend(c);
     }
   });
+  if (mobileCanvas) {
+    mobileCanvas.refresh();
+    return;
+  }
   [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase));
   const nowDraw = performance.now();
   [...document.querySelectorAll('.arena-fx-canvas')].forEach(c => drawArenaCanvas(c, nowDraw));
   [...document.querySelectorAll('.combo-particles-canvas')].forEach(c => drawComboParticlesCanvas(c, nowDraw));
   requestAnimationFrame(() => {
     const n2 = performance.now();
-    [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase));
+    if (mobileCanvas) {
+    mobileCanvas.refresh();
+    return;
+  }
+  [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase));
     [...document.querySelectorAll('.arena-fx-canvas')].forEach(c => drawArenaCanvas(c, n2));
     [...document.querySelectorAll('.combo-particles-canvas')].forEach(c => drawComboParticlesCanvas(c, n2));
   });
@@ -10174,6 +10458,26 @@ function startPixelLoop() {
   pixelFrameId = requestAnimationFrame(stepFrame);
 }
 
+const mobileCanvas = mobileSync?.createCanvasController({
+  selector: '.pixel-matrix-canvas, .arena-fx-canvas, .combo-particles-canvas',
+  draw(canvases, now, animated) {
+    if (animated) {
+      const themes = new Set(canvases.map(canvas => canvas.dataset.pixelTheme));
+      const lightning = now < lightningSurgeUntil ||
+        canvases.some(canvas => canvas._lightningState?.active);
+      if (lightning) pixelPhase += 0.035;
+      else if (themes.has('frost')) pixelPhase += 0.092;
+      else if (themes.has('flame') || themes.has('storm')) pixelPhase += 0.072;
+      else pixelPhase += 0.11;
+    }
+    for (const canvas of canvases) {
+      if (canvas.classList.contains('pixel-matrix-canvas')) drawPixelMatrix(canvas, pixelPhase);
+      else if (canvas.classList.contains('arena-fx-canvas')) drawArenaCanvas(canvas, now);
+      else drawComboParticlesCanvas(canvas, now);
+    }
+  }
+});
+
 let motionPaused = false;
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 function syncMotion() {
@@ -10194,7 +10498,8 @@ function syncMotion() {
   enhanceTextStagger();
   clearInterval(quoteTimer);
   if (!stopped && view === 'home') quoteTimer = setInterval(nextQuote, 7000);
-  if (stopped) { stopPixelLoop(); const np = performance.now(); [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase)); [...document.querySelectorAll('.arena-fx-canvas')].forEach(c => drawArenaCanvas(c, np)); [...document.querySelectorAll('.combo-particles-canvas')].forEach(c => drawComboParticlesCanvas(c, np)); } else startPixelLoop();
+  if (mobileCanvas) mobileCanvas.setAnimated(!stopped);
+  else if (stopped) { stopPixelLoop(); const np = performance.now(); [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase)); [...document.querySelectorAll('.arena-fx-canvas')].forEach(c => drawArenaCanvas(c, np)); [...document.querySelectorAll('.combo-particles-canvas')].forEach(c => drawComboParticlesCanvas(c, np)); } else startPixelLoop();
 }
 $('.bottom-nav')?.addEventListener('keydown', e => {
   const btns = [...document.querySelectorAll('.bottom-nav .ck-nav-btn')];
@@ -10215,45 +10520,63 @@ document.addEventListener('visibilitychange', syncMotion);
 const originalRender = render;
 render = function (preserveScroll = false) {
   originalRender(preserveScroll); enhanceTextStagger(); initPixelMatrices(); syncMotion();
+  if (window.sigmaMobileCharts) window.sigmaMobileCharts.enhance();
+  if (mobileScheduler) mobileScheduler.refresh();
+  else if (!embedded && !demo) {
+    mobileSync?.updateSyncBadge({ pending: roomPendingOps().length, offline: true });
+  }
   if (window.mausbot?.setContext) {
     try { window.mausbot.setContext('view=' + view + ' | progressTab=' + progressTab + ' | dualChartMode=' + dualChartMode); } catch {}
   }
 };
 const originalDrawModal = drawModal;
 drawModal = function () { originalDrawModal(); enhanceTextStagger(); };
-window.addEventListener('resize', () => { [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase)); });
+window.addEventListener('resize', () => { if (!mobileCanvas) [...document.querySelectorAll('.pixel-matrix-canvas')].forEach(c => drawPixelMatrix(c, pixelPhase)); });
+window.addEventListener('sigma:themechange', () => {
+  render(true);
+  if (typeof refreshStudyTimerModalIfOpen === 'function') refreshStudyTimerModalIfOpen();
+  if (typeof refreshReceiptDialog === 'function') refreshReceiptDialog();
+  if (window.sigmaTheme && typeof window.sigmaTheme.syncControls === 'function') {
+    window.sigmaTheme.syncControls();
+  }
+});
 updateHeader(); tick(); setInterval(tick, 1000); render();
 
-// URL checkin parameters auto popup
-const checkinParam = params.get('checkin');
-if (checkinParam === 'snap' || checkinParam === 'sport') {
-  openCheckin('sport');
-} else if (checkinParam === 'distance') {
-  openCheckin('sport');
-  step = 0;
-  draft.km = 6.4;
-  drawModal();
-} else if (checkinParam === 'study') {
-  openCheckin('study');
+function openInitialCheckin(queuedMode) {
+  const requestedMode = params.get('checkin');
+  const mode = ['snap', 'sport', 'distance', 'study'].includes(requestedMode)
+    ? requestedMode : queuedMode;
+  if (mode === 'study') openCheckin('study');
+  else if (mode === 'sport' || mode === 'snap' || mode === 'distance') {
+    openCheckin('sport');
+    if (mode === 'distance') {
+      step = 0;
+      draft.km = 6.4;
+      drawModal();
+    }
+  }
 }
 
 // Online/Offline recovery listeners (guarded against embedded/demo iframe)
-if (!embedded && !demo && typeof window !== 'undefined') {
+if (canConnectToServer() && typeof window !== 'undefined') {
   window.addEventListener('offline', () => {
     isServerOnline = false;
     if (sseSource) { try { sseSource.close(); } catch {} sseSource = null; }
+    mobileScheduler?.refresh();
     render(true);
   });
-  window.addEventListener('online', async () => {
-    const ok = await checkServerHealth();
-    isServerOnline = !!ok;
-    if (isServerOnline) {
-      await flushPendingOps();
-      updateFeedbackSyncStatus();
-      initSSE();
-    }
-    render(true);
-  });
+  if (!mobileSync) {
+    window.addEventListener('online', async () => {
+      const ok = await checkServerHealth();
+      isServerOnline = !!ok;
+      if (isServerOnline) {
+        await flushPendingOps();
+        updateFeedbackSyncStatus();
+        initSSE();
+      }
+      render(true);
+    });
+  }
 }
 
 document.addEventListener('keydown', e => {
@@ -10373,12 +10696,81 @@ if (typeof window !== 'undefined' && window.matchMedia) {
   if (mqDesk.addEventListener) mqDesk.addEventListener('change', onMqChange);
 }
 
-// Startup server health check & state sync (guarded against embedded/demo iframe)
-if (!embedded && !demo && typeof checkServerHealth === 'function') {
+// Startup server health check & state sync + mobile first-paint handoff
+async function restoreMobileMirrors() {
+  if (!mobileMirror) return;
+  const savedQueue = queueReady ? null : await mobileMirror.read(PENDING_OPS_KEY);
+  if (Array.isArray(savedQueue)) {
+    const merged = new Map(savedQueue.filter(op => op?.operationId).map(op => [op.operationId, op]));
+    for (const op of pendingOps) merged.set(op.operationId, op);
+    pendingOps = [...merged.values()];
+  }
+  queueReady = true;
+  savePendingOps();
+
+  const modes = ['sport', 'study'];
+  await Promise.all(modes.map(async mode => {
+    const key = draftStorageKey(mode);
+    if (getSavedDraft(mode)) return;
+    try {
+      if (localStorage.getItem(key) === 'null') return;
+    } catch {}
+    const saved = await mobileMirror.read(key);
+    if (saved?.operationId && !draftMirrorValues.has(key) && !getSavedDraft(mode)) {
+      draftMirrorValues.set(key, saved);
+    }
+  }));
+}
+
+async function syncFromMobile() {
+  if (syncRetrying) return { retry: true };
+  const online = await checkServerHealth();
+  if (!online || navigator.onLine === false) {
+    isServerOnline = false;
+    if (sseSource) { sseSource.close(); sseSource = null; }
+    return { retry: true, offline: true };
+  }
+  isServerOnline = true;
+  const sess = await serverFetch('/session');
+  if (sess && sess.status === 401) {
+    openRoomAuthDialog(sess.message || '该房间已启用邀请口令，请先登录');
+    return { retry: false, offline: false };
+  }
+  if (sess?.ok && sess.role) currentSessionRole = sess.role;
+  if (!sseSource) initSSE();
+  await flushPendingOps(null, true);
+  updateFeedbackSyncStatus();
+  if (hasActiveEditingState()) return { retry: true };
+  const remote = await serverFetch('/state');
+  if (remote?.status === 401) {
+    openRoomAuthDialog(remote.message || '请登录房间后同步云端数据');
+    return { retry: false, offline: false };
+  }
+  if (remote?.ok && !hasActiveEditingState()) {
+    state = mergeRemoteState(remote);
+    persistLocalOnly();
+    render(true);
+  }
+  return {
+    offline: remote?.status === 0,
+    retry: !remote?.ok || hasActiveEditingState() || roomPendingOps().some(op => !op.autoBlocked)
+  };
+}
+
+const mirrorsReady = restoreMobileMirrors();
+if (mobileSync && canConnectToServer()) {
+  mobileScheduler = mobileSync.createSyncScheduler({
+    sync: async () => { await mirrorsReady; return syncFromMobile(); },
+    getPending: () => roomPendingOps().length,
+    onState: mobileSync.updateSyncBadge
+  });
+  void mobileScheduler.runNow();
+} else if (mobileSync && !embedded && !demo) {
+  mobileSync.updateSyncBadge({ pending: roomPendingOps().length, offline: true });
+} else if (canConnectToServer()) {
   checkServerHealth().then(async online => {
     if (online) {
       isServerOnline = true;
-      console.log('[RUN LOG] 在线后端已连接，正在同步云端 SQLite 状态...');
       await flushPendingOps();
       const remoteState = await serverFetch('/state');
       if (remoteState && remoteState.ok) {
@@ -10392,5 +10784,47 @@ if (!embedded && !demo && typeof checkServerHealth === 'function') {
     }
   });
 }
+
+async function finishMobileStartup() {
+  const firstPaint = document.getElementById('sigma-first-paint');
+  const styles = [...document.querySelectorAll('link[data-sigma-style]')].map(link => {
+    if (link.dataset.ready) return Promise.resolve();
+    return new Promise(resolve => {
+      function settle() {
+        link.removeEventListener('load', settle);
+        link.removeEventListener('error', settle);
+        resolve();
+      }
+      link.addEventListener('load', settle);
+      link.addEventListener('error', settle);
+    });
+  });
+  let deadline;
+  await Promise.race([
+    Promise.all([mirrorsReady, ...styles]),
+    new Promise(resolve => { deadline = setTimeout(resolve, 4000); })
+  ]);
+  clearTimeout(deadline);
+  const queuedMode = firstPaint?.dataset.checkin;
+  const shouldFocusPage = firstPaint?.contains(document.activeElement);
+  if (firstPaint) firstPaint.setAttribute('aria-busy', 'false');
+  document.documentElement.classList.remove('sigma-loading');
+  if (!hasActiveEditingState()) render(true);
+  mobileCanvas?.refresh();
+  if (shouldFocusPage) document.getElementById('page')?.focus({ preventScroll: true });
+  openInitialCheckin(queuedMode);
+}
+
+const installButton = !embedded && !demo && document.getElementById('sigma-install');
+if (installButton && mobileSync) {
+  const updateInstallButton = () => { installButton.hidden = !mobileSync.canInstall(); };
+  window.addEventListener('sigma:installchange', updateInstallButton);
+  installButton.addEventListener('click', () => { void mobileSync.promptInstall(); });
+  updateInstallButton();
+}
+void finishMobileStartup();
+void mirrorsReady.then(() => {
+  if (!document.documentElement.classList.contains('sigma-loading') && !hasActiveEditingState()) render(true);
+});
 })();
 

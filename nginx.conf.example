@@ -1,52 +1,67 @@
-﻿# RUN & STUDY LOG · Nginx 反向代理与静态资源缓存配置
-# 适用于阿里云 ECS Linux 服务器 (CentOS / Ubuntu / Alibaba Cloud Linux)
+# Place in conf.d under the nginx http block. Replace the domain before enabling HTTPS.
+limit_req_zone $binary_remote_addr zone=sigmaman_login:10m rate=6r/m;
 
-client_max_body_size 20m;
+map $arg_v $sigmaman_static_cache {
+    default "no-cache, must-revalidate";
+    "~^[a-zA-Z0-9._-]{1,100}$" "public, max-age=31536000, immutable";
+}
 
 server {
     listen 80;
-    server_name _; # 替换为你的实际域名或公网 IP
+    server_name sigma.example.com;
+    client_max_body_size 21m;
+    limit_req_status 429;
 
-    # 静态前端资源根目录 (假设部署在 /var/www/running)
-    root /var/www/running;
-    index index.html;
-
-    # Gzip 压缩加速
     gzip on;
-    gzip_types text/plain text/css application/json application/javascript text/xml image/svg+xml;
-    gzip_min_length 1024;
     gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/json application/javascript application/manifest+json image/svg+xml;
+    # Optional, when the Brotli module is installed:
+    # brotli on;
+    # brotli_types text/plain text/css application/json application/javascript application/manifest+json image/svg+xml;
 
-    # 前端主入口与静态资源
-    location / {
-        try_files $uri $uri/ /index.html;
-        expires 7d;
-        add_header Cache-Control "public, no-transform";
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Connection "";
+
+    location = /api/session {
+        limit_req zone=sigmaman_login burst=8 nodelay;
+        proxy_pass http://127.0.0.1:3000;
     }
 
-    # 上传照片静态直出（高性能）
-    location /uploads/ {
-        alias /var/www/running/server/uploads/;
-        expires 30d;
-        add_header Cache-Control "public, immutable";
-        access_log off;
-    }
-
-    # API 接口反向代理至 Node.js 后端服务 (3000 端口)
-    location /api/ {
-        proxy_pass http://127.0.0.1:3000/api/;
-        proxy_http_version 1.1;
-
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # 支持多端/多标签页 SSE 实时长连接
-        proxy_set_header Connection '';
+    location = /api/events {
+        proxy_pass http://127.0.0.1:3000;
         proxy_buffering off;
         proxy_cache off;
-        proxy_read_timeout 86400s;
-        chunked_transfer_encoding off;
+        proxy_read_timeout 70s;
+        gzip off;
     }
+
+    location ^~ /api/ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_cache off;
+    }
+
+    location ^~ /uploads/ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_cache off;
+    }
+
+    location ~ ^/(?:|index\.html|404\.html|film\.html|pixel-progress-demo\.html|sw\.js)$ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control "no-cache, must-revalidate" always;
+    }
+
+    location ~ ^/(?:[a-zA-Z0-9-]+\.(?:css|js|jpe?g|png|svg|webmanifest)|shared/score\.js)$ {
+        # Node applies the exact frontend filename whitelist.
+        proxy_pass http://127.0.0.1:3000;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control $sigmaman_static_cache;
+    }
+
+    # No filesystem root or alias: server/, dotfiles and repository files return 404.
+    location / { return 404; }
 }

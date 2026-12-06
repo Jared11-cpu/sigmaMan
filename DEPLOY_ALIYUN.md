@@ -1,132 +1,31 @@
-﻿# RUN & STUDY LOG · 阿里云部署上线实战手册
+# 在阿里云 ECS 部署 sigmaMan
 
-本文档提供将 `D:\running` 全套打卡系统部署至阿里云 ECS 服务器（支持 Ubuntu 22.04 / 24.04、Alibaba Cloud Linux 3、CentOS 7/8/9）的完整实战指南。
+公网开放 Nginx 的 TCP 80 和 443。SSH 22 限制到管理网段。Node.js 的 3000 端口只供本机代理访问。准备一个已解析到 ECS 的域名、Node.js 24 或 Docker Compose v2，以及 Nginx 和 Certbot。
 
----
+## 配置房间
 
-## 一、前期准备：阿里云安全组端口配置
+在部署目录将 server/.env.example 复制为 server/.env 并将文件权限设为 600。把 NODE_ENV 改为 production。分别运行两次 openssl rand -hex 24 生成独立的随机口令，将结果填入不同字段。每个口令至少 16 字符。
 
-登录 [阿里云 ECS 管理控制台](https://ecs.console.aliyun.com/)：
-1. 进入「实例与镜像」→「网络与安全组」→ 选择当前 ECS 所属安全组。
-2. 点击「入方向」→「手动添加」，放行以下端口：
-   - **80 / TCP**：HTTP 网站访问（通过 Nginx 接入）。
-   - **443 / TCP**：HTTPS 加密访问（SSL 证书）。
-   - **3000 / TCP**（可选）：直接访问 Node.js 后端服务或开发联调；若只通过 Nginx 反向代理，可不必对公网开放 3000。
-   - **22 / TCP**：SSH 远程终端连接。
+- SIGMAMAN_ROOM_PASSCODE 是成员邀请码。SIGMAMAN_OWNER_PASSCODE 由房主保管。
+- 生产环境只接受 DEFAULT_ROOM_CODE 指定的房间。已有数据库应沿用原房间代号。
+- 同源部署将 CORS_ORIGIN 留空。修改口令后重启服务，已有会话会失效。首次升级也要求重新登录。
 
----
+## 启动后端
 
-## 二、部署方式一：Node.js 24 + PM2 直接部署（推荐）
+直接部署时用专用非 root 用户，并保持 HOST=127.0.0.1。确认该用户可以读取配置，以及写入 server/data 和 server/uploads。在 server 目录运行 npm ci --omit=dev，然后用 PM2 启动 src/server.js 并设置开机自启。
 
-### 1. 安装 Node.js 24
-在服务器终端执行：
-```bash
-# 以 Ubuntu / Debian 为例：
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
-sudo apt-get install -y nodejs
+Docker Compose 从仓库根目录启动。镜像内应用以 UID/GID 1000 运行。创建数据与上传目录并分配给该账号，建议目录权限 0700。已有数据目录和文件也须允许该账号读写，调整权限前先备份。运行 docker compose up -d --build 和 docker compose ps，然后请求 http://127.0.0.1:3000/api/health 验证健康状态。
 
-# 安装进程守护工具 PM2
-sudo npm install -g pm2
-```
+## HTTPS 与 PWA
 
-### 2. 上传工程文件
-将本机 `D:\running` 目录下的所有文件上传至服务器的 `/var/www/running`：
-```bash
-# 在本机通过 scp 上传（以公网 IP 为 123.56.78.90 为例）：
-scp -r D:\running root@123.56.78.90:/var/www/running
-```
+将 nginx.conf.example 安装到 Nginx 的 conf.d，把 sigma.example.com 改为实际域名。运行 sudo nginx -t 后重载 Nginx。运行 sudo certbot --nginx --redirect -d 实际域名，接着运行 sudo certbot renew --dry-run 验证续期。
 
-### 3. 安装依赖与启动服务
-在服务器执行：
-```bash
-cd /var/www/running/server
-npm ci --only=production
+公网登录和手机 PWA 安装都使用 HTTPS。Nginx 将受保护的 API 和照片交给 Node.js 校验。入口和 Service Worker 每次重验证，带构建版本的静态文件可缓存一年。每次发布都更新前端资源版本号，并通过 HTTPS 检查 manifest、图标和 Service Worker。断网检查应用外壳能否打开，重连后检查待同步操作和冲突提示。
 
-# 复制环境变量配置
-cp .env.example .env
+## 备份与恢复
 
-# 使用 PM2 启动服务（名称：running-app）
-pm2 start src/server.js --name "running-app"
+导入和清空尝试在数据库同级的 backups/ 创建 SQLite 恢复点，并在同一写入事务中记录操作者、时间与操作。自动恢复点和审计都在当前主机，需另做异地备份。
 
-# 查看运行状态与日志
-pm2 status
-pm2 logs running-app
+先用 umask 077 限制备份权限，再使用 sqlite3 的 .backup 命令创建数据库一致性副本。SQLite 使用 WAL，在线备份应通过 .backup 读取完整数据库状态。归档 server/uploads，与数据库副本成对加密并复制到独立账户或独立区域的存储。设置保留策略、定期校验 SQLite 的 PRAGMA integrity_check 并验证照片归档可解压。
 
-# 设置开机自启
-pm2 save
-pm2 startup
-```
-
----
-
-## 三、部署方式二：Docker + Docker Compose 一键容器化部署
-
-如果服务器已安装 Docker 和 Docker Compose：
-
-### 1. 一键启动容器
-```bash
-cd /var/www/running
-docker compose up -d --build
-```
-
-### 2. 验证运行状态
-```bash
-docker compose ps
-docker compose logs -f
-curl http://localhost:3000/api/health
-```
-数据文件与上传照片已通过数据卷挂载至宿主机的 `./server/data` 和 `./server/uploads`，容器重启或升级不丢数据。
-
----
-
-## 四、配置 Nginx 反向代理与 HTTPS (SSL)
-
-### 1. 应用 Nginx 配置文件
-```bash
-sudo cp /var/www/running/nginx.conf.example /etc/nginx/conf.d/running.conf
-# 检查语法并重载
-sudo nginx -t
-sudo systemctl reload nginx
-```
-
-### 2. 一键配置 Let's Encrypt 免费 SSL 证书（HTTPS）
-若已为域名解析至该服务器 IP：
-```bash
-sudo apt install -y certbot python3-certbot-nginx
-sudo certbot --nginx -d your-domain.com
-```
-Certbot 将自动配置 HTTPS 证书、配置定期续期并将 HTTP 自动跳转到 HTTPS。
-
----
-
-## 五、SQLite 数据备份与灾备恢复方案
-
-系统采用 Node 24 原生 SQLite (`DatabaseSync`)，开启了高并发 WAL 模式。
-
-### 1. 定期自动备份脚本
-创建 `/var/www/running/backup.sh`：
-```bash
-#!/bin/bash
-BACKUP_DIR="/var/backups/running"
-DATE=$(date +"%Y%m%d_%H%M%S")
-mkdir -p "$BACKUP_DIR"
-
-# 安全备份 SQLite 数据库
-sqlite3 /var/www/running/server/data/running.sqlite ".backup '$BACKUP_DIR/running_$DATE.sqlite'"
-
-# 打包上传图片
-tar -czf "$BACKUP_DIR/uploads_$DATE.tar.gz" -C /var/www/running/server uploads
-
-# 保留最近 30 天备份
-find "$BACKUP_DIR" -type f -mtime +30 -delete
-```
-赋权并加入定时任务：
-```bash
-chmod +x /var/www/running/backup.sh
-(crontab -l 2>/dev/null; echo "0 3 * * * /var/www/running/backup.sh") | crontab -
-```
-
-### 2. 旧浏览器数据一键迁上云端
-在浏览器打开部署好的云端网页，进入右上角「☷ 设置」：
-- 在「后端与云端连接」卡片中，点击「一键将当前本地数据迁移至后端」；
-- 浏览器将自动将旧的本地存储记录全部安全写入云端 SQLite 数据库中。
+旧浏览器数据由房主通过应用导入。恢复整套部署时，先在隔离环境验证配套数据库和照片，随后停止后端、备份当前数据、恢复配套副本及权限，再启动并检查登录、记录和照片。若恢复过旧数据库，轮换口令后再重新开放公网访问。
