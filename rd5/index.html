@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="format-detection" content="telephone=no">
+<meta name="theme-color" content="#f2f1e8">
+<meta name="description" content="RUN & STUDY LOG · 多人竞技、学习、自律与运动综合性打卡网页。每天早起奔跑、专注学习、结伴自律。">
+<title>next_sigmaman · RUN & STUDY LOG · 运动 · 学习 · 自律竞技打卡</title>
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css?v=20261215-rd5">
+<link rel="stylesheet" href="pixel-progress.css?v=20261116s4">
+<link rel="stylesheet" href="desktop.css?v=20261215-rd5">
+<link rel="stylesheet" href="redesign.css?v=20261215-rd5">
+<script src="pixel-progress.js?v=20261116s4" defer></script>
+<script src="shared/score.js" defer></script>
+<script src="app.js?v=20261215-rd5" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#page">跳至主内容</a>
+<aside class="studio-left">
+  <a href="index.html" class="studio-logo" aria-label="Become SigmaMan 首页">
+    <svg class="studio-logo-svg" viewBox="0 0 64 64" width="52" height="52" aria-hidden="true">
+      <rect x="2" y="2" width="60" height="60" rx="13" fill="#232320" stroke="rgba(242,241,232,0.22)" stroke-width="1.5"/>
+      <path d="M11 11 H18 M11 11 V18" fill="none" stroke="rgba(242,241,232,0.22)" stroke-width="1.5" stroke-linecap="square"/>
+      <path d="M53 53 H46 M53 53 V46" fill="none" stroke="rgba(229,73,43,0.45)" stroke-width="1.5" stroke-linecap="square"/>
+      <path d="M15 16 H46 L43 22 H27 L34.5 32 L27 42 H43 L46 48 H15 L27 32 Z" fill="#f2f1e8"/>
+      <path d="M39 26 L46 32 L39 38" fill="none" stroke="#e5492b" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="49" cy="15" r="3.2" fill="#e4a334"/>
+    </svg>
+    <span class="studio-logo-text">Become<br><em>Sigma</em>Man</span>
+  </a>
+</aside>
+<div class="app" id="app">
+  <div class="ticker" aria-hidden="true"><div id="ticker-content"></div></div>
+  <div class="blue-ticker">
+    <div class="blue-flow" id="blue-flow" aria-hidden="true"></div>
+    <time id="clock">06:10:00</time>
+  </div>
+  <div class="progress-strip" id="global-progress-strip">
+    <b>LIVE</b>
+    <div class="live-marquee" id="live-marquee" aria-hidden="true"></div>
+  </div>
+  <div class="masthead ck-masthead">
+    <a class="brand" href="index.html"><img src="logo.svg" alt=""> next_sigmaman</a>
+    <span id="today-date"></span>
+    <div class="masthead-tools ck-masthead-tools">
+      <button type="button" class="icon-button ck-settings-btn" id="open-settings" aria-label="设置、改名字、暂停动效与数据备份"><span aria-hidden="true">☷</span></button>
+    </div>
+  </div>
+  <main id="page" tabindex="-1"></main>
+  <nav class="bottom-nav ck-bottom-nav" aria-label="页面导航"></nav>
+</div>
+<div id="modal-root"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="confetti" aria-hidden="true"></div>
+<div id="feedback-root" aria-live="polite"></div>
+<dialog id="editor">
+  <form method="dialog" id="editor-form">
+    <div class="dialog-heading">
+      <span id="editor-title"></span>
+      <button type="button" id="editor-close" aria-label="关闭">×</button>
+    </div>
+    <div id="editor-body"></div>
+    <div class="dialog-actions">
+      <button type="button" id="editor-cancel">取消</button>
+      <button type="submit" id="editor-save" value="save">保存 →</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
